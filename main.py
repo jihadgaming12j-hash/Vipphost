@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from telebot import TeleBot, types
 
 # ==================== CONFIGURATION ====================
-BOT_TOKEN = "8864602884:AAGi7CEKe0utICYL_b44u9T6mMJPdI0WkpY"      # BotFather থেকে পাওয়া টোকেন
+BOT_TOKEN = "8617728952:AAHNO1fKzQDS_T4F4mPsIMLvQ6PvYKsp70s"      # BotFather থেকে পাওয়া টোকেন
 BOT_USERNAME = "Tghostvbot"       # @ ছাড়া বটের ইউজারনেম
 ADMIN_ID = 8237042199                   # আপনার টেলিগ্রাম নিউমেরিক আইডি
 ADMIN_USERNAME = "jihad_69xi"     # ডিফল্ট Admin Support ইউজারনেম (Admin Panel থেকে পরে পরিবর্তনযোগ্য)
