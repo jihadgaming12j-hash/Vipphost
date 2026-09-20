@@ -1,4233 +1,1166 @@
-# ====================================================
-#               MADE BY SOHAN YT AND FRUX YT
-#   PRIME HOSTING SERVER v3.4 (WALLET + DEPOSIT + CODES
-#   + LINK-BASED FORCE JOIN + UPLOAD REVIEW + RICH BROADCAST)
-# ====================================================
-
-import os
-import sys
-import sqlite3
-import subprocess
-import time
-import random
-import string
-import threading
-import zipfile
-import shutil
-import psutil
-from datetime import datetime, timedelta
-from telebot import TeleBot, types
-
-# ==================== CONFIGURATION ====================
-BOT_TOKEN = "8617728952:AAHNO1fKzQDS_T4F4mPsIMLvQ6PvYKsp70s"      # BotFather থেকে পাওয়া টোকেন
-BOT_USERNAME = "Tghostvbot"       # @ ছাড়া বটের ইউজারনেম
-ADMIN_ID = 8237042199                   # আপনার টেলিগ্রাম নিউমেরিক আইডি
-ADMIN_USERNAME = "jihad_69xi"     # ডিফল্ট Admin Support ইউজারনেম (Admin Panel থেকে পরে পরিবর্তনযোগ্য)
-CHANNEL_USERNAME = "devoloperjihad"   # ডিফল্ট Official Channel ইউজারনেম (Admin Panel থেকে পরে পরিবর্তনযোগ্য)
-
-FREE_LIMIT = 1                         # ফ্রি ইউজার ডিফল্ট লিমিট
-
-# গুরুত্বপূর্ণ: script যেই folder-এ থাকে, সব ডাটা (DB + bot files) সবসময়
-# সেই একই folder-এর ভিতরে সেভ হবে — server/host location পরিবর্তন হলেও
-# path relative না হওয়ায় পুরনো data হারিয়ে যাবে না বা 0 হয়ে যাবে না।
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(BASE_DIR, "hosting_data.db")
-HOST_DIR = os.path.join(BASE_DIR, "hosted_files")       # প্রতিটি ইউজারের ফাইল hosted_files/<user_id>/ এ থাকবে
-ARCHIVE_DIR = os.path.join(BASE_DIR, "user_archives")   # প্রতিটি ইউজারের সব ফাইলের ব্যাকআপ zip: user_archives/<user_id>.zip
-MAX_LOG_SIZE_MB = 5                     # সর্বোচ্চ লগ ফাইল সাইজ (MB)
-
-if not BOT_TOKEN or ":" not in BOT_TOKEN:
-    print("❌ BOT_TOKEN সঠিকভাবে সেট করা নেই! সঠিক টোকেন বসিয়ে আবার চালু করুন।")
-    sys.exit(1)
-
-os.makedirs(HOST_DIR, exist_ok=True)
-os.makedirs(ARCHIVE_DIR, exist_ok=True)
-
-# In-memory state for the multi-step rich broadcast composer (single-admin use)
-BROADCAST_STATE = {}
-
-# In-memory state: admin_id -> bot_id, set while the admin has clicked
-# "♻️ Rewrite File" on a bot and we're waiting for them to send the
-# replacement .py/.zip file.
-ADMIN_REWRITE_STATE = {}
-
-# In-memory state: admin_id -> True while waiting for a username/user id
-# to search for in the "🔍 Search User" flow.
-ADMIN_SEARCH_STATE = {}
-ADMIN_CHAT_TARGET = {}          # admin_id -> user_id, when admin has an open live-chat session with a user
-USER_IN_ADMIN_CHAT = set()      # set of user_ids currently in an open live-chat session with admin
-
-# ==================== PER-USER ZIP ARCHIVE ====================
-def sync_user_zip(user_id):
-    """Rebuilds user_archives/<user_id>.zip from everything currently in
-    hosted_files/<user_id>/ (all .py files + their .log files). This runs
-    every time a user uploads or deletes a bot, so the zip always mirrors
-    exactly what that user currently has hosted — nothing from any other
-    user is ever included. Only the bot owner/admin can reach these zips
-    (via the admin panel), same access level as the existing 'View File'
-    button already had."""
-    user_dir = os.path.join(HOST_DIR, str(user_id))
-    zip_path = os.path.join(ARCHIVE_DIR, f"{user_id}.zip")
-
-    if not os.path.isdir(user_dir) or not os.listdir(user_dir):
-        if os.path.exists(zip_path):
-            try:
-                os.remove(zip_path)
-            except Exception:
-                pass
-        return None
-
-    try:
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for fname in os.listdir(user_dir):
-                fpath = os.path.join(user_dir, fname)
-                if os.path.isfile(fpath):
-                    zf.write(fpath, arcname=fname)
-        return zip_path
-    except Exception as e:
-        print(f"⚠️ sync_user_zip failed for user {user_id}: {e}")
-        return None
-
-# ==================== ZIP-BASED BOT UPLOAD (main.py + requirements.txt etc) ====================
-# Priority order used to auto-detect the entry point inside an uploaded zip.
-ENTRY_FILE_CANDIDATES = ["main.py", "bot.py", "app.py", "run.py", "start.py"]
-
-def _safe_folder_name(raw_name):
-    """Turns an uploaded zip's filename into a safe folder name."""
-    base = os.path.splitext(raw_name)[0]
-    base = "".join(c for c in base if c.isalnum() or c in ("-", "_", ".", " ")).strip()
-    base = base.replace(" ", "_")
-    return base or f"botzip_{int(time.time())}"
-
-def _find_entry_file(bot_dir):
-    """Auto-detects the entry/main file inside an extracted zip project.
-    Checks top-level first (in ENTRY_FILE_CANDIDATES priority order), then
-    falls back to a nested search, and finally to a lone top-level .py file
-    if nothing from the candidate list is found."""
-    for name in ENTRY_FILE_CANDIDATES:
-        top_candidate = os.path.join(bot_dir, name)
-        if os.path.isfile(top_candidate):
-            return top_candidate
-
-    for name in ENTRY_FILE_CANDIDATES:
-        for root, _dirs, files in os.walk(bot_dir):
-            if name in files:
-                return os.path.join(root, name)
-
-    # Fallback: exactly one .py file sitting at the top level of the project
-    top_py_files = [
-        f for f in os.listdir(bot_dir)
-        if f.lower().endswith(".py") and os.path.isfile(os.path.join(bot_dir, f))
-    ]
-    if len(top_py_files) == 1:
-        return os.path.join(bot_dir, top_py_files[0])
-
-    return None
-
-def extract_zip_bot(user_id, zip_bytes, zip_filename, folder_name_override=None):
-    """Extracts an uploaded .zip (which should contain main.py/bot.py/app.py,
-    and optionally requirements.txt + other supporting files) into its own
-    dedicated folder under hosted_files/<user_id>/<zip_name>/, so multiple
-    zip-based bots never collide with each other's files.
-
-    `folder_name_override`, when given, forces the destination folder name
-    (used on admin rewrite so the project keeps living at the same path
-    tied to the ORIGINAL uploaded filename, regardless of what filename
-    the replacement zip itself has).
-
-    Returns (entry_filepath, install_log, error). On success `error` is
-    None and `entry_filepath` points at the detected entry file (main.py /
-    bot.py / app.py / etc). On failure entry_filepath is None and `error`
-    is a human-readable message."""
-    user_dir = os.path.join(HOST_DIR, str(user_id))
-    os.makedirs(user_dir, exist_ok=True)
-
-    folder_name = folder_name_override or _safe_folder_name(zip_filename)
-    bot_dir = os.path.join(user_dir, folder_name)
-
-    # Fresh extraction — wipe any previous contents for this same zip name
-    if os.path.isdir(bot_dir):
-        try:
-            shutil.rmtree(bot_dir)
-        except Exception:
-            pass
-    os.makedirs(bot_dir, exist_ok=True)
-
-    tmp_zip_path = os.path.join(user_dir, f"_tmp_{folder_name}_{int(time.time())}.zip")
-    try:
-        with open(tmp_zip_path, 'wb') as f:
-            f.write(zip_bytes)
-
-        with zipfile.ZipFile(tmp_zip_path, 'r') as zf:
-            # Zip-slip protection — compare both sides as absolute paths,
-            # otherwise a relative bot_dir can never "start with" its own
-            # abspath and every zip gets wrongly rejected.
-            bot_dir_abs = os.path.abspath(bot_dir)
-            for member in zf.namelist():
-                member_path = os.path.abspath(os.path.join(bot_dir_abs, member))
-                if not (member_path == bot_dir_abs or member_path.startswith(bot_dir_abs + os.sep)):
-                    return None, None, "❌ **Unsafe zip content detected — অ্যাবর্ট করা হয়েছে।**"
-            zf.extractall(bot_dir)
-    except zipfile.BadZipFile:
-        try:
-            shutil.rmtree(bot_dir, ignore_errors=True)
-        except Exception:
-            pass
-        return None, None, "❌ **Invalid/Corrupted .zip file।**"
-    except Exception as e:
-        try:
-            shutil.rmtree(bot_dir, ignore_errors=True)
-        except Exception:
-            pass
-        return None, None, f"❌ **Zip extract করতে সমস্যা হয়েছে:** `{str(e)}`"
-    finally:
-        try:
-            os.remove(tmp_zip_path)
-        except Exception:
-            pass
-
-    # If the zip wrapped everything inside one single sub-folder
-    # (e.g. myproject/main.py, myproject/requirements.txt), flatten it
-    # up one level so main.py ends up directly inside bot_dir.
-    entries = [e for e in os.listdir(bot_dir) if not e.startswith("__MACOSX")]
-    if len(entries) == 1 and os.path.isdir(os.path.join(bot_dir, entries[0])):
-        inner = os.path.join(bot_dir, entries[0])
-        for item in os.listdir(inner):
-            shutil.move(os.path.join(inner, item), os.path.join(bot_dir, item))
-        try:
-            os.rmdir(inner)
-        except Exception:
-            pass
-
-    # Locate the entry file: main.py / bot.py / app.py / etc (top-level
-    # preferred, then nested, then a lone top-level .py as last resort)
-    main_path = _find_entry_file(bot_dir)
-
-    if not main_path:
-        shutil.rmtree(bot_dir, ignore_errors=True)
-        return None, None, (
-            "❌ **Zip এর ভেতরে entry file পাওয়া যায়নি।** zip এ অবশ্যই "
-            "`main.py`, `bot.py`, `app.py`, `run.py` বা `start.py`-এর "
-            "একটি থাকতে হবে।"
-        )
-
-    # Best-effort auto-install of requirements.txt, if present next to main.py
-    install_log = None
-    req_path = os.path.join(os.path.dirname(main_path), "requirements.txt")
-    if os.path.isfile(req_path):
-        try:
-            res = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-r", req_path],
-                capture_output=True, text=True, timeout=180
-            )
-            install_log = (res.stdout + "\n" + res.stderr)[-1500:]
-        except Exception as e:
-            install_log = f"⚠️ requirements.txt install failed: {e}"
-
-    return main_path, install_log, None
-
-# ⚡ Multi-Threaded Bot Instance (8 Workers — safer with SQLite than 50)
-bot = TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
-
-# ==================== BUTTON STYLE HELPER (Bot API 9.4+) ====================
-# Force-inject the 'style' field into the outgoing JSON regardless of what
-# the installed pyTelegramBotAPI version's InlineKeyboardButton natively
-# supports. This works on ANY pyTelegramBotAPI version because we override
-# to_dict()/to_json() ourselves instead of relying on the library's own
-# field list — so it always reaches Telegram's servers correctly.
-class _StyledButton(types.InlineKeyboardButton):
-    def to_dict(self):
-        d = super().to_dict()
-        style = getattr(self, "_forced_style", None)
-        if style:
-            d["style"] = style
-        return d
-
-    def to_json(self):
-        import json as _json
-        return _json.dumps(self.to_dict())
-
-def md_escape(text):
-    """Escapes Telegram legacy-Markdown special chars (_ * ` [) so that
-    user-controlled text (first_name, username, filenames, etc.) can be
-    safely embedded inside a Markdown-formatted message without breaking
-    entity parsing (which otherwise causes the WHOLE message to silently
-    fail to send)."""
-    if text is None:
-        return ""
-    text = str(text)
-    text = text.replace("\\", "\\\\")
-    for ch in ("_", "*", "`", "["):
-        text = text.replace(ch, "\\" + ch)
-    return text
-
-def mk_btn(text, callback_data=None, url=None, style=None):
-    kwargs = {}
-    if callback_data is not None:
-        kwargs['callback_data'] = callback_data
-    if url is not None:
-        kwargs['url'] = url
-    btn = _StyledButton(text, **kwargs)
-    if style:
-        btn._forced_style = style
-    return btn
-
-SUCCESS = "success"
-DANGER = "danger"
-PRIMARY = "primary"
-STYLE_CHOICES = [PRIMARY, SUCCESS, DANGER]  # used to cycle broadcast button colors
-
-# ==================== FAST DATABASE SETUP ====================
-def get_db():
-    conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=30000;")
-    return conn
-
-def safe_add_column(cursor, table, coldef):
-    try:
-        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {coldef}")
-    except Exception:
-        pass
-
-def init_db():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            first_name TEXT DEFAULT '',
-            username TEXT DEFAULT '',
-            is_prime INTEGER DEFAULT 0,
-            prime_expire TEXT DEFAULT NULL,
-            bot_limit INTEGER DEFAULT 2,
-            balance INTEGER DEFAULT 0,
-            banned INTEGER DEFAULT 0,
-            reminded_expire INTEGER DEFAULT 0,
-            referred_by INTEGER DEFAULT NULL,
-            referral_count INTEGER DEFAULT 0,
-            referral_bonus_paid INTEGER DEFAULT 0
-        )
-    """)
-    safe_add_column(cursor, "users", "referral_bonus_paid INTEGER DEFAULT 0")
-    # ---- Free-plan time tracking: total seconds a FREE (non-prime) user
-    # has spent hosting bots, counted against the admin-configured global
-    # free-plan time limit (days/hours/minutes) ----
-    safe_add_column(cursor, "users", "free_seconds_used INTEGER DEFAULT 0")
-    # ---- Free-plan WALL-CLOCK timer: starts the moment a free user hosts
-    # their first bot, and keeps running continuously afterwards — even if
-    # they stop or delete that bot. Only resets when they buy/receive a
-    # Prime plan. ----
-    safe_add_column(cursor, "users", "free_timer_started_at TEXT DEFAULT NULL")
-    safe_add_column(cursor, "users", "free_time_notified INTEGER DEFAULT 0")
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS hosted_bots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            filename TEXT,
-            filepath TEXT,
-            logpath TEXT,
-            pid INTEGER DEFAULT NULL,
-            status TEXT DEFAULT 'stopped',
-            auto_guard INTEGER DEFAULT 1,
-            locked INTEGER DEFAULT 0
-        )
-    """)
-    # ---- Upload review workflow columns ----
-    safe_add_column(cursor, "hosted_bots", "upload_status TEXT DEFAULT 'approved'")
-    safe_add_column(cursor, "hosted_bots", "review_chat_id TEXT DEFAULT NULL")
-    safe_add_column(cursor, "hosted_bots", "review_msg_id INTEGER DEFAULT NULL")
-    # ---- Soft-delete: when a USER deletes a bot, the file stays saved on
-    # disk/DB (archived) so the admin can still access it via the user's
-    # zip/file list. Only an admin's own delete permanently removes it.
-    safe_add_column(cursor, "hosted_bots", "deleted_by_user INTEGER DEFAULT 0")
-    # ---- Original filename lock: the exact name the USER used when they
-    # first uploaded the file/zip. This never changes, even when the admin
-    # rewrites/replaces the hosted file's content later.
-    safe_add_column(cursor, "hosted_bots", "original_filename TEXT DEFAULT NULL")
-    # One-time migration for rows created before this column existed.
-    cursor.execute(
-        "UPDATE hosted_bots SET original_filename = filename WHERE original_filename IS NULL"
-    )
-    # ---- Free-plan time tracking helper column (not strictly required for
-    # accounting, which is tick-based, but useful for display/debugging) ----
-    safe_add_column(cursor, "hosted_bots", "started_at TEXT DEFAULT NULL")
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS prime_codes (
-            code TEXT PRIMARY KEY,
-            tk INTEGER DEFAULT 0,
-            days INTEGER DEFAULT 0,
-            max_uses INTEGER DEFAULT 1,
-            used_count INTEGER DEFAULT 0
-        )
-    """)
-    safe_add_column(cursor, "prime_codes", "tk INTEGER DEFAULT 0")
-    safe_add_column(cursor, "prime_codes", "max_uses INTEGER DEFAULT 1")
-    safe_add_column(cursor, "prime_codes", "used_count INTEGER DEFAULT 0")
-
-    # ---- Per-user redeem tracking: guarantees a single user can never
-    # redeem the SAME code more than once, even when that code still has
-    # uses left for OTHER users (max_uses > 1). ----
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS prime_code_redemptions (
-            code TEXT,
-            user_id INTEGER,
-            redeemed_at TEXT,
-            PRIMARY KEY (code, user_id)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS plans (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            bots INTEGER,
-            days INTEGER,
-            price INTEGER,
-            active INTEGER DEFAULT 1,
-            plan_type TEXT DEFAULT 'standard'
-        )
-    """)
-    safe_add_column(cursor, "plans", "plan_type TEXT DEFAULT 'standard'")
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS payment_methods (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            details TEXT,
-            active INTEGER DEFAULT 1
-        )
-    """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS payment_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            req_type TEXT DEFAULT 'plan',
-            plan_id INTEGER,
-            method TEXT,
-            amount INTEGER,
-            trx_id TEXT,
-            status TEXT DEFAULT 'pending',
-            created_at TEXT,
-            decided_at TEXT
-        )
-    """)
-    safe_add_column(cursor, "payment_requests", "req_type TEXT DEFAULT 'plan'")
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-    # ---- Force-join channels: users must join these to use the bot ----
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS force_channels (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT,
-            active INTEGER DEFAULT 1
-        )
-    """)
-    # link-based (supports private channels / folders); username kept for
-    # backward compatibility & auto-verification when it's a public channel
-    safe_add_column(cursor, "force_channels", "link TEXT DEFAULT NULL")
-    safe_add_column(cursor, "force_channels", "chat_id TEXT DEFAULT NULL")
-    conn.commit()
-    conn.close()
-
-init_db()
-
-# ==================== SETTINGS HELPERS ====================
-def get_setting(key, default=""):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
-    row = cursor.fetchone()
-    conn.close()
-    return row['value'] if row else default
-
-def set_setting(key, value):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
-    conn.commit()
-    conn.close()
-
-def get_referral_bonus_tk():
-    try:
-        return int(get_setting("referral_bonus_tk", "0"))
-    except Exception:
-        return 0
-
-# ---- Global FREE Plan settings (bots + days/hours/minutes hosting time) ----
-def get_free_plan_config():
-    """Returns (bots, days, hours, minutes) for the admin-configured global
-    FREE plan limit. Falls back to FREE_LIMIT bots / unlimited time if the
-    admin hasn't set anything yet."""
-    try:
-        bots = int(get_setting("free_plan_bots", str(FREE_LIMIT)))
-    except Exception:
-        bots = FREE_LIMIT
-    try:
-        days = int(get_setting("free_plan_days", "0"))
-    except Exception:
-        days = 0
-    try:
-        hours = int(get_setting("free_plan_hours", "0"))
-    except Exception:
-        hours = 0
-    try:
-        minutes = int(get_setting("free_plan_minutes", "0"))
-    except Exception:
-        minutes = 0
-    return bots, days, hours, minutes
-
-def set_free_plan_config(bots, days, hours, minutes):
-    set_setting("free_plan_bots", bots)
-    set_setting("free_plan_days", days)
-    set_setting("free_plan_hours", hours)
-    set_setting("free_plan_minutes", minutes)
-
-def is_free_plan_enabled():
-    """True (default) means non-Prime users can host bots under the Free
-    Plan limits. If the admin turns this OFF, free/non-prime users cannot
-    host any new bots at all until they buy a Plan."""
-    return get_setting("free_plan_enabled", "1") == "1"
-
-def set_free_plan_enabled(enabled):
-    set_setting("free_plan_enabled", "1" if enabled else "0")
-
-def get_free_plan_bots():
-    return get_free_plan_config()[0]
-
-def get_free_plan_seconds():
-    """0 means UNLIMITED free hosting time (no time-based cutoff)."""
-    _, days, hours, minutes = get_free_plan_config()
-    return days * 86400 + hours * 3600 + minutes * 60
-
-def _fmt_seconds(total_seconds):
-    total_seconds = max(0, int(total_seconds))
-    d, rem = divmod(total_seconds, 86400)
-    h, rem = divmod(rem, 3600)
-    m, _ = divmod(rem, 60)
-    parts = []
-    if d: parts.append(f"{d}d")
-    if h: parts.append(f"{h}h")
-    if m or not parts: parts.append(f"{m}m")
-    return " ".join(parts)
-
-def is_free_time_exhausted(user_id):
-    """True only for a non-prime user whose free-plan wall-clock timer has
-    run past the admin-configured limit. The timer starts the moment they
-    first host a bot and keeps ticking continuously — stopping or deleting
-    bots does NOT pause it. If the admin has left day/hour/min at 0, free
-    time is unlimited and this always returns False."""
-    if is_prime_user(user_id):
-        return False
-    limit_seconds = get_free_plan_seconds()
-    if limit_seconds <= 0:
-        return False
-    row = get_user_row(user_id)
-    started = row['free_timer_started_at'] if row else None
-    if not started:
-        return False
-    try:
-        started_dt = datetime.strptime(started, "%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return False
-    elapsed = (datetime.now() - started_dt).total_seconds()
-    return elapsed >= limit_seconds
-
-def free_time_remaining_text(user_id):
-    limit_seconds = get_free_plan_seconds()
-    if limit_seconds <= 0:
-        return "Unlimited"
-    row = get_user_row(user_id)
-    started = row['free_timer_started_at'] if row else None
-    if not started:
-        return _fmt_seconds(limit_seconds) + " (এখনো শুরু হয়নি)"
-    try:
-        started_dt = datetime.strptime(started, "%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return _fmt_seconds(limit_seconds)
-    elapsed = (datetime.now() - started_dt).total_seconds()
-    return _fmt_seconds(limit_seconds - elapsed)
-
-def start_free_timer_if_needed(user_id):
-    """Starts the free-plan wall-clock timer the FIRST time a free user
-    hosts a bot (upload). Once started, it counts continuously in real
-    time regardless of whether bots are running, stopped, or deleted —
-    it never pauses. Only buying/receiving a Prime plan resets it."""
-    if is_prime_user(user_id):
-        return
-    row = get_user_row(user_id)
-    if row and not row['free_timer_started_at']:
-        conn = get_db()
-        cursor = conn.cursor()
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute(
-            "UPDATE users SET free_timer_started_at = ? WHERE user_id = ?",
-            (now_str, user_id)
-        )
-        conn.commit()
-        conn.close()
-
-# ---- Admin Support / Official Channel (set / change / remove) ----
-def get_admin_support_username():
-    """Returns current admin-support username (no @), or None if explicitly removed."""
-    val = get_setting("admin_support_username", None)
-    if val is None:
-        return ADMIN_USERNAME
-    if val == "":
-        return None
-    return val
-
-def get_official_channel_link():
-    """Returns current official channel link (full https://t.me/... URL,
-    supports private/folder links), or None if explicitly removed."""
-    val = get_setting("official_channel_link", None)
-    if val is None:
-        return f"https://t.me/{CHANNEL_USERNAME}"
-    if val == "":
-        return None
-    return val
-
-# ---- Upload review workflow settings ----
-def is_auto_approve_upload():
-    # Manual approval step has been removed — every upload is auto-approved.
-    return True
-
-# ==================== HELPER FUNCTIONS ====================
-def register_user(user_id, first_name="", username="", ref_by=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
-    exists = cursor.fetchone()
-    if not exists:
-        free_bots = get_free_plan_bots()
-        if ref_by and ref_by != user_id:
-            cursor.execute(
-                "INSERT INTO users (user_id, first_name, username, bot_limit, referred_by) VALUES (?, ?, ?, ?, ?)",
-                (user_id, first_name, username, free_bots, ref_by)
-            )
-            cursor.execute("UPDATE users SET referral_count = referral_count + 1 WHERE user_id = ?", (ref_by,))
-            conn.commit()
-        else:
-            cursor.execute(
-                "INSERT INTO users (user_id, first_name, username, bot_limit) VALUES (?, ?, ?, ?)",
-                (user_id, first_name, username, free_bots)
-            )
-            conn.commit()
-    else:
-        cursor.execute("UPDATE users SET first_name = ?, username = ? WHERE user_id = ?", (first_name, username, user_id))
-        conn.commit()
-    conn.close()
-
-def is_prime_user(user_id):
-    if user_id == ADMIN_ID:
-        return True
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT is_prime, prime_expire FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-
-    if row and row['is_prime'] == 1:
-        if row['prime_expire']:
-            try:
-                expire_date = datetime.strptime(row['prime_expire'], "%Y-%m-%d %H:%M:%S")
-                if datetime.now() > expire_date:
-                    cursor.execute(
-                        "UPDATE users SET is_prime = 0, prime_expire = NULL, bot_limit = ? WHERE user_id = ?",
-                        (get_free_plan_bots(), user_id)
-                    )
-                    conn.commit()
-                    conn.close()
-                    return False
-            except Exception:
-                pass
-        conn.close()
-        return True
-    conn.close()
-    return False
-
-def get_user_row(user_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return row
-
-def is_banned(user_id):
-    if user_id == ADMIN_ID:
-        return False
-    row = get_user_row(user_id)
-    return bool(row and row['banned'] == 1)
-
-def get_bot_limit(user_id):
-    if user_id == ADMIN_ID:
-        return 999
-    row = get_user_row(user_id)
-    return row['bot_limit'] if row and row['bot_limit'] else get_free_plan_bots()
-
-def reset_free_time_used(user_id):
-    """Clears a user's free-plan timer — called whenever they gain Prime
-    status (fresh start once they upgrade). The timer will start again
-    from scratch only if/when they ever host a bot while back on Free."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE users SET free_seconds_used = 0, free_timer_started_at = NULL, free_time_notified = 0 WHERE user_id = ?",
-        (user_id,)
-    )
-    conn.commit()
-    conn.close()
-
-def add_prime_days(user_id, days):
-    if days <= 0:
-        return
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT prime_expire FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-
-    now = datetime.now()
-    if row and row['prime_expire']:
-        try:
-            current_expire = datetime.strptime(row['prime_expire'], "%Y-%m-%d %H:%M:%S")
-            new_expire = (current_expire if current_expire > now else now) + timedelta(days=days)
-        except Exception:
-            new_expire = now + timedelta(days=days)
-    else:
-        new_expire = now + timedelta(days=days)
-
-    expire_str = new_expire.strftime("%Y-%m-%d %H:%M:%S")
-    cursor.execute(
-        "UPDATE users SET is_prime = 1, prime_expire = ?, reminded_expire = 0 WHERE user_id = ?",
-        (expire_str, user_id)
-    )
-    conn.commit()
-    conn.close()
-    reset_free_time_used(user_id)
-
-def set_bot_limit(user_id, new_limit):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE users SET bot_limit = ? WHERE user_id = ?", (new_limit, user_id))
-    conn.commit()
-    conn.close()
-
-def adjust_balance(user_id, delta):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    current = row['balance'] if row else 0
-    new_balance = max(0, current + delta)
-    cursor.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_balance, user_id))
-    conn.commit()
-    conn.close()
-    return new_balance
-
-def set_ban(user_id, banned_flag):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE users SET banned = ? WHERE user_id = ?", (banned_flag, user_id))
-    conn.commit()
-    conn.close()
-
-def get_active_plans():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans WHERE active = 1 ORDER BY id ASC")
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
-
-def get_active_methods():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM payment_methods WHERE active = 1 ORDER BY id ASC")
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
-
-def add_bot_limit(user_id, delta):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT bot_limit FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    current = row['bot_limit'] if row and row['bot_limit'] else get_free_plan_bots()
-    new_limit = current + delta
-    cursor.execute("UPDATE users SET bot_limit = ? WHERE user_id = ?", (new_limit, user_id))
-    conn.commit()
-    conn.close()
-    return new_limit
-
-# ---- ADMIN: CUSTOM PER-USER PLAN (independent of the store `plans` catalog) ----
-def give_custom_plan(user_id, bots, days):
-    """Grants a custom plan directly to one user: ADDS `bots` to their
-    current bot limit and ADDS `days` on top of their current prime
-    expiry (same additive behaviour as a normal plan purchase)."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT bot_limit FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    if not row:
-        free_bots = get_free_plan_bots()
-        cursor.execute(
-            "INSERT INTO users (user_id, bot_limit) VALUES (?, ?)",
-            (user_id, free_bots)
-        )
-        conn.commit()
-        current = free_bots
-    else:
-        current = row['bot_limit'] if row['bot_limit'] else get_free_plan_bots()
-    new_limit = current + bots
-    cursor.execute("UPDATE users SET bot_limit = ? WHERE user_id = ?", (new_limit, user_id))
-    conn.commit()
-    conn.close()
-    if days > 0:
-        add_prime_days(user_id, days)
-    return new_limit
-
-def edit_user_plan(user_id, bots, days):
-    """Directly SETS (not adds) a user's bot limit and prime expiry —
-    used by admin to correct/overwrite a user's current plan exactly."""
-    conn = get_db()
-    cursor = conn.cursor()
-    if days > 0:
-        expire_str = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute(
-            "UPDATE users SET bot_limit = ?, is_prime = 1, prime_expire = ?, reminded_expire = 0 WHERE user_id = ?",
-            (bots, expire_str, user_id)
-        )
-    else:
-        cursor.execute(
-            "UPDATE users SET bot_limit = ?, is_prime = 0, prime_expire = NULL WHERE user_id = ?",
-            (bots, user_id)
-        )
-    conn.commit()
-    conn.close()
-    if days > 0:
-        reset_free_time_used(user_id)
-
-def remove_user_plan(user_id):
-    """Removes a user's current plan entirely — resets them back to the
-    default free bot limit and clears their prime status/expiry."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE users SET is_prime = 0, prime_expire = NULL, bot_limit = ? WHERE user_id = ?",
-        (get_free_plan_bots(), user_id)
-    )
-    conn.commit()
-    conn.close()
-
-# ---- FORCE-JOIN CHANNELS (now link-based; supports private/folder links) ----
-def get_active_force_channels():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM force_channels WHERE active = 1 ORDER BY id ASC")
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
-
-def _resolve_channel_verify_target(ch):
-    """Returns the identifier get_chat_member should use: '@username' if the
-    link was a public t.me/<username> link, else the stored chat_id for
-    private channels/folders, else None if unverifiable."""
-    if ch['username']:
-        return f"@{ch['username']}"
-    if ch['chat_id']:
-        return ch['chat_id']
-    return None
-
-def user_missing_channels(user_id):
-    if user_id == ADMIN_ID:
-        return []
-    missing = []
-    for ch in get_active_force_channels():
-        target = _resolve_channel_verify_target(ch)
-        if target is None:
-            # Private link with no chat_id supplied — can't verify membership,
-            # so we can't force it. Skip rather than lock users out forever.
-            continue
-        try:
-            member = bot.get_chat_member(target, user_id)
-            if member.status in ('left', 'kicked'):
-                missing.append(ch)
-        except Exception:
-            missing.append(ch)
-    return missing
-
-def render_join_gate(chat_id, missing, msg_id=None):
-    msg = (
-        "🔒 **বট ব্যবহার করার আগে নিচের চ্যানেলগুলোতে Join করুন:**\n"
-        "━━━━━━━━━━━━━━━━━━━\n"
-        "Join করার পর **✅ I've Joined - Check Again** বাটনে ক্লিক করুন।"
-    )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for ch in missing:
-        label = f"📢 Join @{ch['username']}" if ch['username'] else f"📢 Join Channel #{ch['id']}"
-        markup.add(mk_btn(label, url=ch['link'], style=PRIMARY))
-    markup.add(mk_btn("✅ I've Joined - Check Again", callback_data="check_join", style=SUCCESS))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def try_credit_referral_bonus(user_id):
-    row = get_user_row(user_id)
-    if not row or not row['referred_by'] or row['referral_bonus_paid'] == 1:
-        return
-    bonus = get_referral_bonus_tk()
-    if bonus > 0:
-        adjust_balance(row['referred_by'], bonus)
-        try:
-            bot.send_message(
-                row['referred_by'],
-                f"🎉 **Referral Bonus!** আপনার Wallet-এ `{bonus}` TK যোগ হয়েছে একজন নতুন ইউজার আপনার লিংক দিয়ে জয়েন করায়।",
-                parse_mode="Markdown"
-            )
-        except Exception:
-            pass
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE users SET referral_bonus_paid = 1 WHERE user_id = ?", (user_id,))
-    conn.commit()
-    conn.close()
-
-def send_or_edit(chat_id, text, reply_markup=None, message_id=None, parse_mode="Markdown"):
-    if message_id:
-        try:
-            bot.edit_message_text(text, chat_id, message_id, parse_mode=parse_mode, reply_markup=reply_markup)
-            return
-        except Exception as e:
-            if "message is not modified" in str(e).lower():
-                return
-            pass
-    try:
-        bot.send_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
-    except Exception as e:
-        print(f"⚠️ send_or_edit failed for chat {chat_id}: {e}")
-
-# ==================== CRASH GUARD WORKER ====================
-def crash_guard_worker():
-    while True:
-        try:
-            conn = get_db()
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM hosted_bots WHERE status = 'running'")
-            running_bots = cursor.fetchall()
-
-            for b in running_bots:
-                pid = b['pid']
-                bot_id = b['id']
-                user_id = b['user_id']
-                filepath = b['filepath']
-                logpath = b['logpath']
-
-                if os.path.exists(logpath) and os.path.getsize(logpath) > MAX_LOG_SIZE_MB * 1024 * 1024:
-                    with open(logpath, 'w', encoding='utf-8') as f:
-                        f.write(f"--- [LOG RESET DUE TO EXCEEDING {MAX_LOG_SIZE_MB}MB AT {datetime.now()}] ---\n")
-
-                is_alive = False
-                if pid and psutil.pid_exists(pid):
-                    try:
-                        p = psutil.Process(pid)
-                        if p.status() != psutil.STATUS_ZOMBIE:
-                            is_alive = True
-                    except Exception:
-                        is_alive = False
-
-                if not is_alive:
-                    if b['auto_guard'] == 1 and b['locked'] == 0:
-                        try:
-                            log_file = open(logpath, 'a', encoding='utf-8')
-                            log_file.write(f"\n--- [AUTO RESTART AT {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ---\n")
-                            log_file.flush()
-                            proc = subprocess.Popen(
-                                [sys.executable, "-u", os.path.basename(filepath)],
-                                stdout=log_file,
-                                stderr=log_file,
-                                cwd=os.path.dirname(filepath)
-                            )
-                            log_file.close()
-                            cursor.execute("UPDATE hosted_bots SET pid = ? WHERE id = ?", (proc.pid, bot_id))
-                            conn.commit()
-                        except Exception:
-                            cursor.execute("UPDATE hosted_bots SET status = 'stopped', pid = NULL WHERE id = ?", (bot_id,))
-                            conn.commit()
-                    else:
-                        cursor.execute("UPDATE hosted_bots SET status = 'stopped', pid = NULL WHERE id = ?", (bot_id,))
-                        conn.commit()
-            conn.close()
-        except Exception as e:
-            print(f"⚠️ crash_guard_worker error: {e}")
-        time.sleep(10)
-
-# ==================== FREE PLAN TIME LIMIT WORKER ====================
-FREE_TIME_CHECK_INTERVAL = 15  # seconds — how often we sweep for expired free-plan timers
-
-def free_time_worker():
-    """Sweeps all FREE (non-prime) users whose free-plan WALL-CLOCK timer
-    has started. The timer starts the moment a user hosts their first bot
-    (see start_free_timer_if_needed) and counts continuously in real time
-    from then on — it is NOT tied to a bot actually running, so stopping
-    or deleting the bot does NOT pause or reset it. Once elapsed time
-    passes the admin-configured limit, any currently-running bots for that
-    user are force-stopped once and the user is notified to buy a plan.
-    If the admin leaves day/hour/minute at 0, free time is unlimited and
-    this loop is a no-op."""
-    while True:
-        try:
-            limit_seconds = get_free_plan_seconds()
-            if limit_seconds > 0:
-                conn = get_db()
-                cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT user_id, free_timer_started_at FROM users "
-                    "WHERE (is_prime = 0 OR is_prime IS NULL) "
-                    "AND free_timer_started_at IS NOT NULL AND free_time_notified = 0"
-                )
-                candidates = cursor.fetchall()
-
-                for row in candidates:
-                    uid = row['user_id']
-                    started = row['free_timer_started_at']
-                    try:
-                        started_dt = datetime.strptime(started, "%Y-%m-%d %H:%M:%S")
-                    except Exception:
-                        continue
-                    elapsed = (datetime.now() - started_dt).total_seconds()
-                    if elapsed < limit_seconds:
-                        continue
-
-                    cursor.execute(
-                        "SELECT * FROM hosted_bots WHERE user_id = ? AND status = 'running'", (uid,)
-                    )
-                    user_running_bots = cursor.fetchall()
-                    for ub in user_running_bots:
-                        if ub['pid']:
-                            try:
-                                if psutil.pid_exists(ub['pid']):
-                                    psutil.Process(ub['pid']).kill()
-                            except Exception:
-                                pass
-                        cursor.execute(
-                            "UPDATE hosted_bots SET status = 'stopped', pid = NULL WHERE id = ?",
-                            (ub['id'],)
-                        )
-                    cursor.execute(
-                        "UPDATE users SET free_time_notified = 1 WHERE user_id = ?", (uid,)
-                    )
-                    conn.commit()
-                    try:
-                        bot.send_message(
-                            uid,
-                            "⏰ **আপনার Free Plan এর নির্ধারিত হোস্টিং সময় শেষ হয়ে গেছে!**\n"
-                            "🚫 আপনার সব Bot বন্ধ করে দেওয়া হয়েছে এবং আর ফ্রিতে হোস্ট করা যাবে না।\n"
-                            "💎 আবার হোস্ট করতে হলে একটি Plan কিনুন।"
-                        )
-                    except Exception:
-                        pass
-                conn.close()
-        except Exception as e:
-            print(f"⚠️ free_time_worker error: {e}")
-        time.sleep(FREE_TIME_CHECK_INTERVAL)
-
-def expiry_reminder_worker():
-    while True:
-        try:
-            conn = get_db()
-            cursor = conn.cursor()
-            cursor.execute("SELECT user_id, prime_expire, reminded_expire FROM users WHERE is_prime = 1 AND prime_expire IS NOT NULL")
-            rows = cursor.fetchall()
-            now = datetime.now()
-            for r in rows:
-                if r['reminded_expire'] == 1:
-                    continue
-                try:
-                    expire_date = datetime.strptime(r['prime_expire'], "%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    continue
-                if timedelta(0) < (expire_date - now) <= timedelta(days=1):
-                    try:
-                        bot.send_message(
-                            r['user_id'],
-                            f"⏳ **আপনার Prime VIP মেয়াদ আগামীকাল শেষ হবে!**\n"
-                            f"মেয়াদ শেষ হওয়ার তারিখ: `{r['prime_expire']}`\n"
-                            f"চালিয়ে যেতে 💎 PRIME VIP ZONE থেকে নতুন প্ল্যান কিনুন।",
-                            parse_mode="Markdown"
-                        )
-                    except Exception:
-                        pass
-                    cursor.execute("UPDATE users SET reminded_expire = 1 WHERE user_id = ?", (r['user_id'],))
-                    conn.commit()
-            conn.close()
-        except Exception as e:
-            print(f"⚠️ expiry_reminder_worker error: {e}")
-        time.sleep(3600)
-
-threading.Thread(target=crash_guard_worker, daemon=True).start()
-threading.Thread(target=expiry_reminder_worker, daemon=True).start()
-threading.Thread(target=free_time_worker, daemon=True).start()
-
-# ==================== KEYBOARDS ====================
-def main_menu_keyboard(user_id):
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        mk_btn("📤 Upload Bot (.py)", callback_data="upload_info", style=PRIMARY),
-        mk_btn("📱 My Hosted Bots", callback_data="my_bots", style=SUCCESS)
-    )
-    markup.add(mk_btn("💎 PRIME VIP ZONE 🌟", callback_data="prime_zone", style=DANGER))
-    markup.add(
-        mk_btn("👤 My Profile", callback_data="profile", style=PRIMARY),
-        mk_btn("👥 Referral Program", callback_data="referral_info", style=SUCCESS)
-    )
-    markup.add(mk_btn("🎟️ Redeem Coupon", callback_data="claim_code", style=DANGER))
-    markup.add(mk_btn("❓ Help & Guide", callback_data="help_guide", style=SUCCESS))
-
-    channel_link = get_official_channel_link()
-    admin_uname = get_admin_support_username()
-    contact_row = []
-    if channel_link:
-        contact_row.append(mk_btn("📢 Official Channel", url=channel_link, style=DANGER))
-    if admin_uname:
-        contact_row.append(mk_btn("📞 Admin Support", url=f"https://t.me/{admin_uname}", style=SUCCESS))
-    if contact_row:
-        markup.add(*contact_row)
-
-    if user_id == ADMIN_ID:
-        markup.add(mk_btn("⚙️ Admin Control Panel", callback_data="admin_panel", style=PRIMARY))
-    return markup
-
-def admin_panel_keyboard():
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        mk_btn("🧾 Pending Payments", callback_data="admin_pending_trx", style=PRIMARY),
-        mk_btn("📜 Payment History", callback_data="admin_trx_history_0", style=DANGER)
-    )
-    markup.add(
-        mk_btn("💰 Deposit History", callback_data="admin_deposit_history_0", style=PRIMARY)
-    )
-    markup.add(
-        mk_btn("🗂️ Manage Plans", callback_data="admin_plans", style=SUCCESS),
-        mk_btn("💳 Manage Payment Methods", callback_data="admin_methods", style=DANGER)
-    )
-    markup.add(
-        mk_btn("👥 All Users", callback_data="admin_users_0", style=SUCCESS),
-        mk_btn("🤖 All Hosted Bots", callback_data="admin_bots_menu", style=SUCCESS)
-    )
-    markup.add(
-        mk_btn("📢 Broadcast Message", callback_data="admin_broadcast", style=DANGER),
-        mk_btn("🎟️ Generate Redeem Code", callback_data="admin_genkey", style=SUCCESS)
-    )
-    markup.add(
-        mk_btn("👥 Set Referral Bonus", callback_data="admin_setref", style=DANGER),
-        mk_btn("📊 Server Status", callback_data="server_stats", style=SUCCESS)
-    )
-    markup.add(mk_btn("📢 Force-Join Channels", callback_data="admin_forcechannels", style=DANGER))
-    markup.add(mk_btn("🛠️ Support & Channel Settings", callback_data="admin_supportsettings", style=SUCCESS))
-    markup.add(mk_btn("🆓 Set Free Plan", callback_data="admin_freeplansettings", style=DANGER))
-    markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-    return markup
-
-# ==================== COMMAND HANDLERS ====================
-@bot.message_handler(commands=['start'])
-def start_cmd(message):
-    user_id = message.from_user.id
-    ref_by = None
-
-    text_args = message.text.split()
-    if len(text_args) > 1 and text_args[1].startswith("ref_"):
-        try:
-            ref_by = int(text_args[1].replace("ref_", ""))
-        except ValueError:
-            pass
-
-    register_user(user_id, message.from_user.first_name or "", message.from_user.username or "", ref_by)
-
-    if is_banned(user_id):
-        bot.send_message(message.chat.id, f"🚫 **আপনাকে এই সার্ভিস থেকে Ban করা হয়েছে।**\nবিস্তারিত জানতে Admin এর সাথে যোগাযোগ করুন: {_support_line()}")
-        return
-
-    missing = user_missing_channels(user_id)
-    if missing:
-        render_join_gate(message.chat.id, missing)
-        return
-    try_credit_referral_bonus(user_id)
-
-    is_prime = is_prime_user(user_id)
-    user_name = message.from_user.first_name or "User"
-    limit = get_bot_limit(user_id)
-
-    badge = "👑 PRIME VIP MEMBER" if is_prime else "FREE STANDARD USER"
-    limit_info = f"🚀 Hosting Limit: {limit} Bots" if is_prime else f"📦 Hosting Limit: {limit} Bot(s)"
-    free_time_line = ""
-    if not is_prime and get_free_plan_seconds() > 0:
-        free_time_line = f" ├ ⏰ **Free Time বাকি:** {free_time_remaining_text(user_id)}\n"
-
-    welcome_msg = (
-        f"🎬 **Mᴀᴅᴇ Bʏ Jɪʜᴀᴅ 𝟔𝟗 ⸙** 🎬\n"
-        f"👑 **Tɢ Hᴏsᴛɪɴɢ Bᴏᴛ** 👑\n\n"
-        f"✨ **Welcome, {user_name}!**\n\n"
-        f"👤 **User Profile Card:**\n"
-        f" ├ 🏷️ **Name:** `{user_name}`\n"
-        f" ├ 🆔 **User ID:** `{user_id}`\n"
-        f" └ 💎 **Status:** **{badge}**\n\n"
-        f"⚡ **Services:**\n"
-        f" ├ {limit_info}\n"
-        f"{free_time_line}"
-        f" └ 🛡️ **Crash Guard:** {'24/7 Enabled' if is_prime else 'Prime Only'}\n\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👇 **Select an option below:**"
-    )
-    bot.send_message(message.chat.id, welcome_msg, parse_mode="Markdown", reply_markup=main_menu_keyboard(user_id))
-
-def _support_line():
-    uname = get_admin_support_username()
-    return f"@{uname}" if uname else "Admin"
-
-@bot.message_handler(content_types=['document'])
-def handle_document(message):
-    user_id = message.from_user.id
-    register_user(user_id, message.from_user.first_name or "", message.from_user.username or "")
-
-    # ---- ADMIN REWRITE FLOW: admin previously clicked "♻️ Rewrite File"
-    # on some bot and we're now waiting for the replacement .py/.zip.
-    if user_id == ADMIN_ID and user_id in ADMIN_REWRITE_STATE:
-        target_bot_id = ADMIN_REWRITE_STATE.pop(user_id)
-        handle_admin_rewrite_upload(message, target_bot_id)
-        return
-
-    if is_banned(user_id):
-        bot.reply_to(message, "🚫 **আপনি Ban অবস্থায় আছেন, তাই ফাইল আপলোড করতে পারবেন না।**")
-        return
-
-    missing = user_missing_channels(user_id)
-    if missing:
-        render_join_gate(message.chat.id, missing)
-        return
-
-    orig_name = message.document.file_name or ""
-    is_zip = orig_name.lower().endswith('.zip')
-    is_py = orig_name.lower().endswith('.py')
-
-    if not orig_name or not (is_py or is_zip):
-        bot.reply_to(message, "❌ **Invalid File Format!** Please upload a `.py` script or a `.zip` (containing `main.py`, `requirements.txt`, etc).")
-        return
-
-    if is_free_time_exhausted(user_id):
-        bot.reply_to(
-            message,
-            "⏰ **আপনার Free Plan এর হোস্টিং সময় শেষ হয়ে গেছে।**\n💎 নতুন Bot হোস্ট করতে হলে একটি Plan কিনুন।"
-        )
-        return
-
-    if not is_prime_user(user_id) and not is_free_plan_enabled():
-        bot.reply_to(
-            message,
-            "🚫 **Free Plan বর্তমানে বন্ধ আছে।**\n💎 বট হোস্ট করতে হলে একটি Prime Plan কিনুন।"
-        )
-        return
-
-    max_allowed = get_bot_limit(user_id)
-    filename = orig_name
-
-    file_info = bot.get_file(message.document.file_id)
-    downloaded_file = bot.download_file(file_info.file_path)
-
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT id FROM hosted_bots WHERE user_id = ? AND filename = ?", (user_id, filename))
-        existing_bot = cursor.fetchone()
-
-        cursor.execute("SELECT COUNT(*) as count FROM hosted_bots WHERE user_id = ? AND deleted_by_user = 0", (user_id,))
-        current_count = cursor.fetchone()['count']
-
-        if not existing_bot and current_count >= max_allowed:
-            bot.reply_to(message, f"⚠️ **Limit Reached!** You can host max {max_allowed} bot(s). Upgrade to Prime VIP for more.")
-            conn.close()
-            return
-
-        install_log = None
-        if is_zip:
-            entry_path, install_log, err = extract_zip_bot(user_id, downloaded_file, filename)
-            if err:
-                bot.reply_to(message, err)
-                conn.close()
-                return
-            filepath = entry_path
-            logpath = filepath + ".log"
-        else:
-            user_dir = os.path.join(HOST_DIR, str(user_id))
-            os.makedirs(user_dir, exist_ok=True)
-            filepath = os.path.join(user_dir, filename)
-            logpath = filepath + ".log"
-            with open(filepath, 'wb') as new_file:
-                new_file.write(downloaded_file)
-
-        auto_ok = is_auto_approve_upload()
-        upload_status = 'approved' if auto_ok else 'pending'
-
-        if existing_bot:
-            cursor.execute(
-                "UPDATE hosted_bots SET filepath = ?, logpath = ?, status = 'stopped', pid = NULL, upload_status = ?, deleted_by_user = 0, original_filename = ? WHERE id = ?",
-                (filepath, logpath, upload_status, filename, existing_bot['id'])
-            )
-            bot_row_id = existing_bot['id']
-        else:
-            cursor.execute(
-                "INSERT INTO hosted_bots (user_id, filename, filepath, logpath, status, upload_status, original_filename) VALUES (?, ?, ?, ?, 'stopped', ?, ?)",
-                (user_id, filename, filepath, logpath, upload_status, filename)
-            )
-            bot_row_id = cursor.lastrowid
-        conn.commit()
-    except Exception as e:
-        print(f"⚠️ handle_document error for user {user_id}: {e}")
-        bot.reply_to(message, "❌ **ফাইল আপলোড করার সময় একটি সমস্যা হয়েছে। আবার চেষ্টা করুন।**")
-        conn.close()
-        return
-    conn.close()
-
-    start_free_timer_if_needed(user_id)
-    sync_user_zip(user_id)
-
-    reply = f"✅ **{filename}** saved successfully!\n\n📱 Click 'My Hosted Bots' to control it."
-    if is_zip:
-        reply += "\n\n📦 Zip extracted, `main.py` set as entry point."
-        if install_log is not None:
-            reply += f"\n\n📋 **requirements.txt install log (last part):**\n```\n{install_log[-800:]}\n```"
-    bot.reply_to(message, reply)
-
-def handle_admin_rewrite_upload(message, bot_id):
-    """Admin has sent the replacement .py/.zip for `bot_id`. The old
-    file/folder is permanently removed and replaced — the user cannot
-    get the old version back, and is not notified of the change.
-
-    IMPORTANT: the ORIGINAL filename the user uploaded with is never
-    changed here, regardless of what the admin's replacement file is
-    named. Only the file's *content* is replaced; the filename shown to
-    the user, the DB `filename`/`original_filename`, and the file's
-    extension are all preserved exactly as they were."""
-    chat_id = message.chat.id
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    if not b:
-        conn.close()
-        bot.send_message(chat_id, "❌ **Bot পাওয়া যায়নি (হয়তো ইতিমধ্যে Delete হয়ে গেছে)।**")
-        return
-
-    if not message.document or not message.document.file_name:
-        conn.close()
-        bot.send_message(chat_id, "❌ **কোনো ফাইল পাওয়া যায়নি। আবার Rewrite চেষ্টা করুন।**")
-        return
-
-    # The name we will KEEP no matter what — never overwritten by the
-    # admin's replacement filename.
-    locked_filename = b['original_filename'] or b['filename']
-
-    upload_name = message.document.file_name
-    is_zip_upload = upload_name.lower().endswith('.zip')
-    is_py_upload = upload_name.lower().endswith('.py')
-    if not (is_zip_upload or is_py_upload):
-        conn.close()
-        bot.send_message(chat_id, "❌ **শুধু `.py` অথবা `.zip` ফাইল পাঠান।**")
-        return
-
-    # Extension must match the ORIGINAL file's type — this is what keeps
-    # the locked filename's extension meaningful/consistent.
-    original_is_zip = locked_filename.lower().endswith('.zip')
-    original_is_py = locked_filename.lower().endswith('.py')
-    if is_zip_upload != original_is_zip or is_py_upload != original_is_py:
-        conn.close()
-        bot.send_message(
-            chat_id,
-            f"❌ **Original file `{locked_filename}` একটি `{'.zip' if original_is_zip else '.py'}` ফাইল।** "
-            f"Rewrite করতে হলে একই ধরনের (`{'.zip' if original_is_zip else '.py'}`) ফাইল পাঠান, "
-            f"filename অবশ্যই অপরিবর্তিত থাকবে (`{locked_filename}`)।"
-        )
-        return
-
-    # Stop the running process (if any) before touching its files
-    if b['pid'] and psutil.pid_exists(b['pid']):
-        try:
-            psutil.Process(b['pid']).kill()
-        except Exception:
-            pass
-
-    # Permanently remove the OLD file/folder — unrecoverable
-    old_path = b['filepath']
-    try:
-        if old_path and os.path.isfile(old_path):
-            old_dir = os.path.dirname(old_path)
-            # If it lived in its own dedicated zip-bot folder, wipe the whole folder
-            if os.path.basename(old_path) in ENTRY_FILE_CANDIDATES and os.path.isdir(old_dir):
-                shutil.rmtree(old_dir, ignore_errors=True)
-            else:
-                os.remove(old_path)
-    except Exception:
-        pass
-    try:
-        if b['logpath'] and os.path.exists(b['logpath']):
-            os.remove(b['logpath'])
-    except Exception:
-        pass
-
-    file_info = bot.get_file(message.document.file_id)
-    downloaded_file = bot.download_file(file_info.file_path)
-
-    install_log = None
-    if is_zip_upload:
-        # Force the extracted project to live under a folder derived from
-        # the LOCKED original filename, not the admin's replacement name.
-        folder_name = _safe_folder_name(locked_filename)
-        entry_path, install_log, err = extract_zip_bot(
-            b['user_id'], downloaded_file, locked_filename, folder_name_override=folder_name
-        )
-        if err:
-            conn.close()
-            bot.send_message(chat_id, err)
-            return
-        new_filepath = entry_path
-    else:
-        user_dir = os.path.join(HOST_DIR, str(b['user_id']))
-        os.makedirs(user_dir, exist_ok=True)
-        new_filepath = os.path.join(user_dir, locked_filename)
-        with open(new_filepath, 'wb') as f:
-            f.write(downloaded_file)
-    new_logpath = new_filepath + ".log"
-
-    # NOTE: `filename` / `original_filename` are intentionally NOT updated —
-    # they stay exactly as the user originally set them.
-    cursor.execute(
-        "UPDATE hosted_bots SET filepath = ?, logpath = ?, status = 'stopped', pid = NULL, deleted_by_user = 0 WHERE id = ?",
-        (new_filepath, new_logpath, bot_id)
-    )
-    conn.commit()
-    conn.close()
-
-    sync_user_zip(b['user_id'])
-
-    msg = f"✅ **Bot `{bot_id}` (`{locked_filename}`) rewrite সম্পন্ন হয়েছে। পুরাতন ফাইল permanently মুছে ফেলা হয়েছে। Filename অপরিবর্তিত আছে।**"
-    if is_zip_upload and install_log is not None:
-        msg += f"\n\n📋 **requirements.txt install log:**\n```\n{install_log[-800:]}\n```"
-    bot.send_message(chat_id, msg)
-    render_admin_bot_detail(chat_id, bot_id)
-
-# ==================== LIVE CHAT: USER -> ADMIN RELAY ====================
-@bot.message_handler(
-    content_types=['text', 'photo', 'video', 'document', 'voice', 'audio', 'sticker', 'video_note', 'animation'],
-    func=lambda message: message.from_user.id in USER_IN_ADMIN_CHAT
+# =====================================================
+# Python Code Protector
+# Protected by Telegram Code Protector Bot
+# =====================================================
+
+import base64
+import zlib
+import marshal
+
+_DATA = (
+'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'
+'A4LulwgAuXZSPlEUq7lhaBaRyUVyff0Ojz2KmewoDfQ5+wMo/YxoIRVRfBBhot4X6APkh/gjooRJhIrHfFgnJPfjSoXO+QdwIPEX'
+'loY1kyslmiFE831jfqcvYsTHKIKLpMvha86KeQxSvYsNvxhx2Ud10VwXdmkrSSkIMO0wShHNsHO4z8lFDPwvn7aSDCLCuQuaoHZ5'
+'PJBCBSh9OJKEsMprt/XQbTvnRNweMUjwZ0QHQMAnUXLQ90yJtDP+Dy/7tAiTQNoKbePQ8O6LKPr8nopovgsTar5Vmsdbv9Q6pZvZ'
+'dUtVejt1y2Jqy0LZgRttobKWidYlc/LFoQtDF90X3NP7QubtE813NJRO//joY6OPP/rYo1MnF7UF89qCZYUyKWXJmHqx/Yn26ZIF'
+'4yZIpdaScrUzRbdUJb8VtNcHLx2c0c02zm2dK7jheFv5dsMvW95q+Vlr6Mjx4OETwRPdwbL7QmknJ9qWFYXqlCVTylT5jGrBVDyb'
+'EjaaLjZfaJ5qWTAWopJ7C9RgziCa9FOzOxdMVXM77uiovIKrJVdKrlZdqZotCeXumGwN5+Zf3Xpl6x9XTGmWCpmrQ1eGrnqveF/r'
+'e33o+tDr7uvuGwdClR2hwuNThnD25nezd8ydXdzTNr+n7Z3ehd4HF3sd8/Cv3bG4py+0p29ZQeUfU3yUQpm3LVeS/povtjzRMuV+'
+'17j5gxIqr3RZR5ksF9sv8EPwUdqqhAvGzXfM2MiyF8pmTi7kVoTMtlu5FVMnfnzq+6duli3ubr/48HxuxURz0Gxb0uon9375kamH'
+'Q9rsFzuvnrxy8uqDVx58bcfre6/vff3g9YM3tO+kvJkb2tq2WNA+X9COxgbaS9rLxkvG6ZOzjpceCiVvn1QvpWdePvbMsenAe+nF'
+'kw04Qa1PtL6oEMXf3bMNoeztP9zx473f3/vjg98/eFP7Tnpop+09Y8cHSipjy7JKaP3RJ45OdT/VccdIpWycyQolWyda/sGQvqQz'
+'XzQ9YZoamu26pduxrFAl6+8kU6nls82hlJqJY+9rU+JThC1pU13T+4OW4qCueFlDpWUBgEkML+quNl9pvtpxpWO2JZS/J7jvWMjS'
+'CgCqTSLg9oXHvjB1ZlG7YV67YVmhTWqhl1LzL1c+U7mUkn658FLhTPpMYNZ1I/3G+WDy0fCGzbNFN5QfqJVp5sl6mJf8DVf3X9k/'
+'q5rPK5/1vT5+fXw+r/rG7ht7grl1k60Qb8yYOjuzK2goCapKPr7jVFDJOR9SdFJKxJi8rITfux8ZAebeMxV/cmdfNO43YtxOmOn3'
+'TFWf3EmnjGm8RP9DSq1uoOPXxVx6yLjn4yVLdnz225b65eQV8LQ61Z00aCSW+vC9lgqDHSwYXBh6KHjWHRoaDg56gh5vMG8kaBlZ'
+'0I2Ic5uwyn9fTsPaPrmTunI0PllWr5f5P/7JSFk66I8B3ldmvnOEFr610OH8hpsnbtYHc49+vfUTjG6h7/omgfl5Ky/zRDX1tt7Y'
+'eYh6OzO1U698u3QDPP9cW7ujs1z5i5piCH+5hcawRAcRv9yW2ZlPvaNNgy/v5OKXdzZn3pdN/XVKzskM1V9XaiD8b/mZJ3OpYFmt'
+'/uRWar5a36lV3tLQGAJVm6O9lY7ZbuXrO63KW6U0huX6zgPaW3uU+L1acZ+VunWAPB9Kvy9DGUrLYK2KUCmNz1Y9u0cd2qnA5900'
+'Pu9R4nM1DblCBzK7UqmFVH3XBuVCIY3hpiSIXSjP6FYo3qXp+5KV7yr03Rb1u0YFPptpfLak4/NmLP/dIhWU86418z5K8R6lv8+k'
+'fs9IY5ishtj3MpQQ+162/r4tyveKaQyt9MlU5XtbM08qVIs0Pi8q9Cct2kWjAp/NND5blPicqz9ZqlwsoTHcqu9RKxd3q3soZZhS'
+'w7O8FcAMMblh6fUsbVfo078u6NM3e1TdKnj/EiptutVyYqvda2hvWUVC7XWsNToZIZWMQU5PcUwBVChVK2lYJRrrsJpqlYLyaLuB'
+'1e/WrqlnX6MXKGqqMBETIzz/JhVZfoUXWbZP8b/dNAodEgmH2r9JxVj45NVMfvurlCgWsOps3A4kQRUcCsbGVUhKcg/A4111wD9Y'
+'sS+i4RmK6wpU0PZ7B4CnjGh47oJDtak1iSczUXbGtWLQFk91PkSoO+SZCElp1fFEk67fO9zn8jgHuBOYqhMDFgM898bhWBBKSkaF'
+'m2rn6SHHgB0JIWJQ8xxE/Csmf53Yv4QtKbAn4F7+wtDM0HuFlfO63EnVVPffZuRONoYt6Rc/f+HzTz66aCmetxTPeBcte0KWPVKN'
+'bxdseFNq2KxSCpZyCqadM+zc3pv7buW0BY+fCGczMw2z21/fc33Pq/teP3T9UGjrgfmiA/PZB6Z1QHTkttPzOW0fJlGZebA9bqha'
+'TqWM6RMdHyVhzHs5bZ/8NosBtJZSEEnPB1yWUnDXh+L1N8uMdYdVb+4prqvQvpWng+e3KvR1Bw1v7VXi80ESHtbXm7Q/M9IQ9ksX'
+'kiq65HIBED6HtleSJUd0EzQeoeiKA5ghupvaRbOKXOohnUfRrdiEB5GUJ2g5TUghNaTCFAjqVTFdqlLIpY3l8qiEbzrJN3W3Uiwt'
+'GTWO4lsSmlOvqClJKEEfK0Gi2U0h2iNDF7EUi313qMl3I/8dzV1WlGoaoq3mQAg+nI5CHgGd00wNQwwQ+olUx+cNcP1OlHjw9saC'
+'GUdMhlUpijaIiMA1yPS7nQ5POVohOxhihFvh91b4nJ4Bps7pGQKGm+FpdxTmCBIDNLRAyQVfZFQQ1udk+tze/rNoSVxLBDyC8fKI'
+'w+dz+ohwwOd0MsPegYDbqfd4/U7G0QfcSaUtDgOrCCIFcED24hD9PNVLx9SsMOU0Tjma561U4xYBHrDJ2/WVk6Ikln1JaNnXpcDR'
+'Fqz0DIKVHoVWetdp23VgbLlqciTlbMQUN+g+JVnVE2RBc1hGZCfh9gDBOEUuL2aaZz/j8ssY6qVAU30opPyYt9Tb953zsxunTe+l'
+'FX/n/L/6cBi+nJJOW+mI0uEZQ6O6s86xUS834OO+SWyssBF8GyIqrCLCrNeIZLHGCWrJkrqQuu/6+VDqvpBlX1C3j0NNhFVP2Krx'
+'ZMHOuVL4LY1ogUtFcSN5QP4rYiZiRcLZYsS4YcAJADGGH0rHk/ATeYyYoqeAiIn4eApalwufeKvxcXP0E/8e+BUdla8QkQUKJ14l'
+'worH8TgOL784ismlMqXXpceCZvEFBSp6sYTXyAGgx3lByPPkKNBLfOKvkiNDKGaJF5HUef0VR4WGRo8K8YIjvqDvMaUkMy/hIuKU'
+'V77OFyGIWIhc59qLMtW8xovEfkLaIRRaxfeFP5z0vPhCkvDnkbDWHwstIJ3mTyU9bpUXMV2WCtgYcSS+Q0r4gURMd5UMMN+P72Fr'
+'pV2H55UtlbZvTuzaY0S09nK06+QQFlTMGciOSQBiwMVZtREdEQCjOXwSQo/fe9bpGSeW8b7KgT4AJIffgWJqfEnq93oGXUNoJK33'
+'+iqdnnMuzusZ1w45/fBcalWNmxFb2Qe8/QEUJ5WOm8i7gKtKx80oa3L6/L7KEWhB6bgOZWeYJEAp/lBgFp3/ex5wfhij4CIM82uk'
+'dkDrTeSECWbBOeDLeUkcfD7x85LSZ2OQwaPiqi4cYh6IvxRNK4IXPCN0vIwwHIPP2FLhC4pC2Mw9QiWBO35AfiCKXmcFmWO0ThlB'
+'sDgOfPu+Q+STT5PmvSG26A0S/S2+XMnIJwbUBFNn1Yybhx2c74zDXUnO45SOG1DyVorwt2cXvJxzuKMvSSRm3O3qi2hHxhzcsJeL'
+'GOx24dFuH1eTBBENnz5wgfo9A1gMrKI46nj0YEhVo6efGyNi8eNj/jNeT3xl0FM6oqttaG+x2VsarFqyhxAxIofnLSPpfm+g/4zT'
+'R1C53ef3crB4IplIEfjsI26Hf9DLDeO2wjn9PhT4euzO87Az+Dk0ZzS6IFG0JeToyuk4mnf1xsTNoXsO3I9+yu9Hy3pKZ3muNKTN'
+'DVvS3jdkQ/jPKlpd/YGO0hn/iVKZNB9RKp32AwyWjQpTs2JZqUrSf5BK5TMzhXO5QeZgKK8mqMr+TcHGf6KUmzUfUspCbVCVCwVk'
+'5t7K7Q1lnJqwva/Ne4/Z88ahZZXC9AjNl2Cm0rMhRw7mSNd+BEE9vayhjGlTw/OGzYuG2lndXPt8ae2yllKn/As0J31ZRZuOQ25l'
+'kh6abUwmW2ccTSue3EDKQ0rC9CpX2wt20zEjXSs97qv3es45PS5gWJzMKOcYGXFy+wlt5hPIOlQwEqk5oe94VeBpQVx7mqgc8cyZ'
+'DDmAyjdiFSuQM1EVTiVwUDghhBOBZ1sUOKSW+5wvGhzEecsivModGKjChcJtc1mhwuobe0OG+qCqnozH73SkrIjOfwbb7hyIGDyB'
+'YTv/5uuX8pDRkSMkH3IApyh0zsIpWJpTxuh8ToXnVDg1q+I03UA9c1oYL3XEZGf9Y27nQB05S+Y6Rq8w7BfnoitKUIpRXVD6g2rp'
+'mZZedWx+WGhD9HAn8hgiTQ60Wc9GVlFC5q4IdULQCKIAHYClM4bnv8iPVQkPAZi+iNbvhcnpB+oJ9i2H389ZVREVahwj9AD3EyLM'
+'t9v73UAp2+2E9GNE+vIvMDYjro+VQmmtOA/lAj1nTLnQfKEjZCyYpJeSs6ZV095Zfyh516T6fUNyOKdwcujCsbAleVLHAystx4Ad'
+'pXiZB0u18sd7lHJHitaSAsRo8esKm6Awi6ge8nk9EfVAYHjER7oDEPZXvMoRY+JOh+BAkeSre4yf8TCOL5dA3t/q8gVeeHrX1YNX'
+'Dn7zUMhSFtSVkf5xVwizjho8ogSxR/R2O895wLPRbn844HALMRa7nditu2FFeLx2O2ki9wt+2GE+HX5Xvx3nzNUX8AOGtMNk83PV'
+'7wQO3m6lOcRhPuz6EX7OfhQNEBiJRfLHX6P+WaFWp3xkVqi3LlMQ8O380crJ0EQn4ytkMrpJ7BAtYYJi9pQ4GUo54RGrFEU+FIti'
+'qGxyFks2dTesrm66Qmo9R2wHiagGMZLaUQAVNgI2GQEqBJ0IDHGOYQZ+HP1jFe0O7uyAd9TD+Eac/S6Hm+k/A9spU2pnypjTTK+V'
+'V+87/OTQaQXiG87rxhObyEkxpWTk7bzOHlPwT1FNlq8ctd2VVnICtc+pR9Wze4xBHdQA6vujJxSYaCsqcJuCuYI4gQAkZg3egJ/p'
+'A7xzFuhZPeA7RIUj0EwkbwVzDmLzMOry4ZGBgE+wZDh5tKOtUSzJ72V82DC/e0yPekryAQhJayWRQkXoU+OKU6esKv4QFV3GPUh+'
+'ewHcUW/JHeFBf4Ao1/vPxJ/yGh6wO8kQc8jl34dwc5TA+bIRNsDHHglbUpYM5kn/k9Wxo06q6cGQoXii4W/NmyYVsGESo/i6GdUM'
+'91ISLIYnVB8oKcvm2wbLRCu/6lVyaLGHANo2FH7QfYja0lmaoDYFeSviEZ0UAHfR26huVQO9h44TjgDo9ux2x9KpBdQIDKgbT3cQ'
+'NxARZYBzwyiQJXIDR0RDRoR7F4P3MCD4UHN21MEN+SLKPr/HpxHFaPxoaYbP2uE79xtBGuQ7xAvOTJaJprA2fV7LhDdVTX5xXrch'
+'rNU/9sVwdt5k4IJpSQ9ocV5fMqOBYKL+fa0xnL9xQZcTNpgnjpEBQuaWGHJENAMOzxAi7hHOBfThWD8lt0Z/Ra1/fmAT1auKHUrC'
+'tVmt9EjzaOSQrFslQbiypyxj9lMJUqjXTaGRpsBzlbam3xXyu3ZKP57tsaPhjbBlc04UDGQf76xtbq9lHvIGYK26Eac6a07Wth0Y'
+'zxVi8HjyGWDRvAFfja2js10a1xfwjdkFs4CandvgzwGrBgb9YTxZuDOiBfTgQT2xtqGOnMOJKDu9oxED5x21Dzr6gSgdi2h5vbgT'
+'yFkVJidoNwoWsLnaB/q4f4SXAIJFGwGLJUPqxcNPHH5x75zzZue84ehEw1JW4eXPX/r8RMOCKj2s0j3e9lhbMGXrgqpcfKlYUFXG'
+'v8RWkVIOFLoIKBTiUNNyp9G6aTMg5m5FvP+CITRlU8iYFsZk3ErbuLG2rauxk+mqrQNsNG5kahsamPqOtu52GwMr6b/jmtnIb7Ua'
+'oPN8wJWoBcOBftT2DwoCq6ginZy/dAwMAG3oDgx7uP8BXx/F4drBIxyFUm0K68wXzRfM0/kzzpmTs203Mm/oglm17+rqPiZHqWm1'
+'6Tc647ISfu/68DTfl7JyqRf0JcprdIkybq2IaOZrynhKWKS5EuxiceeM1Wsd8GOoXq10N4PdT5kgRpUwRp0wRhOLSdASbYKW6Nik'
+'BKXqWH3CGEPCGGPCGNO6bTQnbKNl3bzJCfKmsKkJWpTCpiWMSV+3vgwJXpJPkZmgRVls9rql56xbem6C0vPY/HVLL1i39MIEpW9g'
+'mQRjtoHdKKl3zVP5iXB9LH6Ism6yOfYB0tFHNVP1nY21XY0CfmlpYmwdXUxjTwvbxRKaDKg5vdQeR7AzZVpsXY3NgJeOd7a013be'
+'z7Q23l8elzBG3DFdjT1dTENjU213WxdTUlK+qsD1UxEZAzpQidYbTbgtPh1JZHeeH3FxK0q0dbe1xadFptntGnb5VxW6Y0VCh9uB'
+'/Pg6dfc5PMhWr5OKcw67PGgVJjRy3eSDTo5DI7KxVUlXd4lPDVtzvzfg8d9b2ZC6z+sJwAA7XDKtF3NYyVNETaBivPieMo9vHuSc'
+'RATh9Qz47MQGeHWiEpIISQPOTmzwoLsO/+rpGy8SE9o9Xr9r0CVXnOOL9L2Bt2BATayh44FcHr6Z2u6ujhYblNjeaOsqX2tZrFwK'
+'gl8K7NHqKGK4uzrK7R1KEDMiM9SrYQGZ14BvxbLy+b0jI86BFavLEQAWeyjg4FaXu31lo1DJtz6UGCSDO17MKwvtsi1yjIxw3nPQ'
+'pHGAx3Mu56gdmEg/juXq+d8kpBj2DdkTjMH4Rt6hEi4Y4ihHDii9nGsID5Xb42Ymvhy2+zieAY+DEraxi1mdtyY2wSePNnY2yiRp'
+'YflC89cE77v3ArU8hkPJ3kqoxW98qQmRsv/sejhhALW266QZdpy3EzZ5HWDB5Z4IE60CGEm/xtPl2jmem7je8fy16hr/+acbWDvg'
+'W+cwObiRcIw/xfLH0pzDsUmPj5UimFIsvjxamnXFGDks94jYRmC7+s+jNALxsh2Swsiq7Te2T67AMf1+1znneiCDTbeji8pVeMvh'
+'GQD8VLJqOyKdHd+4bsbxX9/T0DnGUJFoH3b6z3gH/vODmADtDzj9DpfbJxOTaJhWwsLT9woLQoeiitA/7E6HVt0yk4CTUyIz0YmK'
+'4UdfbnSGpSt8BW7jzkd3jXvYCEecHjQIW9Gqfs7p8CdaqQPOftdALHIlJCavHOrx/LWGY/zcvUyfz+lHPfzKaTvrHFsH059zuANO'
+'uXaO/9m91EsUGrgTA0nr/v0ATYKlcI8AHzHHN2k80+3ynJXZRHMSkg9WDREOcegrlxec/A8iOOr3DgMTEFH3u70+p1XB/UM0Ubxy'
+'wuVxEQHTv6BxDkpMfk3zAqaUJ/dNNIRNKRd7L/Q++eBEU1ilf9z2mG2ZsqTr7lAWddIdhlKnTzVNNweL2xZU7Xd04uuxBVXrHb34'
+'altQdSyp0viX1gVVm1iUEYsyQlH5fOL24NbOBRXLJ4aX9gWVTXzpWFAdj1YCr1iq5PX4gurEbb7csO7BO0qFWhNtAsS2LKiO3Y7W'
+'qsNadVBrqhhfu6CqEytqXlAdFV8w5zIUZODzajGvVp20nCp+SsJPSVBcutjjowuqFrGTYpZkMYsJP5nEfqMLr23YH7GJakyghjxm'
+'MY8GP2nEVgfzy4OVTQuqZtJS8oZNRQFf62OtX2nHh2OPHftq22pNrqgcu0ElkF8puhVryq+U3Up5+RUK0iWOVJVyhsBiKSqoZW2+'
+'XyW1JuxWsQo1UcQJGsrxUraxrbG+S8AKTZ0d7THMwtOsiFFqmMMRNUlyXb1iqUR0g05//xmvx8n9M0ob1REl5IhoB5yDjoDbH1sz'
+'ESXnHfWpozJ7fu0YUDYrVMj9O3zJhJ77Wqk1108wream8sa5BVVTWJ98sepCVUifN1EvzNZX2t7PK5zcOTl64WBQtXWmGYLV0yf6'
+'Y/7BH2D6pEKaqFBnV5xv3HWmTLGuqEZhG3e22NjGzi5Ejx2SzQDGvpyfTCtzX21bdyPLlB4uZw5bmQ4bU99ha2prqe/CVFamoYMR'
+'OBnkXngAqGGc5wXHr3whqzAj0VndwYBMt4r7BJ8/xiCGHgVddXSSfZJJpmBECnGS719vkseXKeoLdK0CKqtXNCngrVnRpvgQ39rx'
+'7VHahnHqDkWiFSurnbEJInk56wvUxKz0QULOwqtkhPFKURivskVSVkg9/Gcj9DZB1c2fOPz3qECeaKF5PS8ZngxcA6uyc+i6q1gh'
+'qPJ5+XvKkiX1uQPBDTvm6kNp+0KW6qCuOip5T/mNBY+ZqFMEyXt6FnVZX6T8Fl0UL3nXRcfBTa81DjGLh5hXq5WerGIa5wSlSDTO'
+'Ylo6QVq1TFpFgrQambTKHrpn8y4VmS2dZLaSiNxU7IMHZs7WI/EHIE3L21urPDSk6VonjQLSHF8nDcTZ2mKup8e/I54gRxaqnLBL'
+'5cwZb4CDn2GXBw0JrMRpsehBuYI3dAwAq8gMub19Dre+qbOxkVDJDJFRVjJNcZ7yMNre1tLe0sUzalVMwEMSonYdBaW8nbaeP25/'
+'xuHzlPgRgaAnaN5N3pjTXwlUFUrUCDGOxUjfsdmckhbOPkcssRjSlUhK7EO0U2rJGiCndfWxZpJFcV0VUZF6VFh6RM2XpBXyr0Ao'
+'6bhiYpXwQ8ShHXM5Lpi3+QWjU6pzhQVT9cO0Hz7wpxtCabUhS92kalkTW0tVc2mhtN0hyx7+c+pSctpzrUFm+9zOUPreUPK+STV+'
+'Tl9KzXjubHDT7jlfKPNAKPXgpBaNwZKnAkFDcVBV/PGdAnJKjcYqc55Q4UrM/eSOTviYErYk8x9TYh9Tw8kpT6jxY2rsY3o4Ne0J'
+'LX5Mv+vDg8xf2lRbRn07o46i/iKjLpV6MyWjroh6syy5tkb55kEawrcoY51F+ZaZxjDVWLdR+RZDY1hkrNupfGsHDWGcil+kXQZW'
+'bH64eUk8lMW+K7pp2e/KboXsd1W3MvYdtiu1jUOjPk6LgQ6DJAiu02Qz4Az0qh0j3Sc3wWmQsA4nuJLfOlSWYDIzU7SgKln5uHFm'
+'94LKSh43z5x8V1Wxej8QR4FZNQqxPYBV7D9K7O+U4z/u4mB/LBXIGitwoihK8Xg9FceJ+oFXiaBFCjFZJ0uPt8HDtdwEfdEfF9es'
+'r5JpGZS4Seexgh/9wnc0NZUz2PUqLHskvmyP1088zxOv7R7nKF8NsJ14SB74X7Q+OQP0Wl9gjHEwWF+ldDU6Paj/HYjQ2600vxZX'
+'bEXpLp99VXIuC8bmqCJm3AewmhXMKputDxm2zdXPG/YGVXvXsB/bJwNmIlGqJafaJMDCxoOOysZlIJBkYkBwTioE6B5ZaJ1U058R'
+'DzbR9uMJIptCOOQgwM3m7zXPsO+qam6kQbAaOhTRxucnIBB5z9lFFPcWRSAZkc/K0UyNR1M4VxwaTZ3AtiQL5M+GkGHjzMZ5Q1FQ'
+'VbQGlB5K0I4ApBihRzZ30yxdgRS+glXgL/H+pGSV0WeAYdX4gW0C2HbbCOZtbCCQJp67INtDqcdLHgSXMP0Bv3dw0Fr5u4kTNPW7'
+'ZDNF/e4g9jCfJtQfcQxiws6bMbCsXssZ8aMgaHy4TZCyCwdiK+/duXBHqHDXvCpvonayO2ywTBVfODhdPFN0pXzesGU2a27H9fx5'
+'w+6gavdqQBMpu/volYAmZ1cbs2eLs+oUgTAAvyOpkjgJFUPidsTFqeLiGqvwnFbsBFc6HqiU4+CI4YdaetWPxGQqcS4lXncRl0vk'
+'7wa0mEt8S1yGCsrQSstgdbKOpjWSI1RJvNkmtwEnmcFgIwZvEFO2MxF6mPgJR+Zv2HGe7PURzYDr3LB3IIJO7Z2eAXJw0qpFl7d+'
+'IHOjYPAGzxk6h7kiLLCYjnobV4+gyw3phQc8OBntg8N+MXs5pL8foehpfjmlZ03TL+6cfjSUVxFKr5xoXzKlTbXP7A6ZrI81TdTi'
+'W/10eshUSN4MKVObp7gnDz/WMFEbNponGt/X6iaLL5ZfKJ/eOJ02XTs1uqDfkODbN9RTAeL59uGZ/tmUmeaFrPKwwXxx34V9U41P'
+'Hg6qctdAiOUr4LR7tb9D3rpTKWf1AnvSfjGFWsb+U2qTzGME4vK5g0aKNAZl/HnJQgltLHd0eBNiEbXEd61mbXfdu0Uoq9DLe4cU'
+'+6LuObH/NYG/0svwVzHfW5pAC2IL3IC9eBvJIDmXGL8/MqOAxZwEn1UQ4ngU9sSKflRLEnTGIamr5wJ4J4nPL09gC/R0F8TxWXi/'
+'LyTxsJd4hcLtVc87tOY3YnItChrX8x6q/K7+s+SyGC/sxp6AN+CD9pJDjqhfxZjozS5odEq27wGv00ckrCNoYspgC+KIA7y9xe0c'
+'9CO7UIV0cRU5RulntvGEgp6n6n0SOh/bQ6gJ4bAlJ/AdwCn4nJVNPN2eIatct91NKb6/oni4oniAKT66v7h9fzFr1UVMUTsLojol'
+'2DtiRMxOpP6cd5RTEmGQz8+NkCI3koXtgQgr0noa3jmNibRQXL7/xltX8pULbnagFQN+2N7djhHYf1YZeWZGSRQ/b89xBgYN8nDV'
+'NH8a3vccT6QYKV1G1EtL2JK+lG4NpW+daA9r06fpkDYHP+kzp0ZD+g0T9e9Xbp/sD6Zab5nL5vwTze8bUiEaGe6MpYyCxYwttzK2'
+'zIwGt9WHMhom9Xc0VHL2xUeeeOTJL8zo5y1li+bqeXN1yHxgojlsSJ03bA6qNn98RyvQ8xm/gZKAms+4Swy+31Rn1WmotzT6ujQg'
+'1mkI5VFEG51ALoUIgBYRgEJug1sDAVBxCAD2cgkCEWVVrIonGP53ooZYu3oyMHWcMEaKLMyE9ZDpBbo+jLkrtGr4DSyS1B1dJFwl'
+'pAygcAUPbF68fe0b/Pk1hrjXeoy/2E1yGI2cP7NyVTQ5748LgNuOQTmhTHFz3EFHJTw78QnhntuFBNFKGM6OATDsfA6XB8/BkjP/'
+'eIZmHKH4qrCfrYTa3LWgdsmSN92O5x0qeuctvUFdL8Lw1k8Hw0uGrGnTfHYV0PZB1bYYIG+NFn5LV4YAvVUAaDqrzkC9Zcio26x8'
+'axMNofwpm4ZPvedJAJqWUFSP8vaXaqkTDE4KyHEi3LVk58qYzEbeA7no4ELmojugCWPeAZRywMyqeo6sEPumrCP2TVtT7EvjX6s6'
+'gFw0G9uY1tjxCOfZ0sl2Ra8YI9Q+YmzCRQpXizGlvBUOcR/Y72QELFwOOxFD7CZ88bsZcdLocPPbzkqPik7it5JnSzknnjhD4C5n'
+'BPOi8tjFZsQxoB7q4P1Nks3PJ1w3Bvwr5KrinP1OweMjw3PZpJ+cE/g8H26UNrKIyZocPygIs3lmGUXa8sZjNcxhQbMRVVjDF6ue'
+'2yau6JjEWxldzGRjGyRl/fd4AbiaPy75b3EC8IgWNj6olFup78glDbFLWuYatHuczgHAR0egngu49if4HUwv3cF0ZsnC1+qndgaz'
+'KhfTqpYsGU+en1SFUzIu513Ke7ZgUrOUmnu5/JnyZysXU63zqdZgWU0o9dCkVrDcDhuPhU3pQWPhHTUeU9RRSaaLhguGp0xhnfGi'
+'/oL+aeNyGpW+bcL3KVhRqcAEzbb7NdKbSYqQuVKKDjsU3Twr2h4VhQq31AnEmODwNKYWRm70iJWATdQ3hfP8iNvV7/ITx6noYW+g'
+'MpLJnx0Xstuj2UVHMCjsiJj5g67dbGOnrba98TodUZ4DgkgiQMhFika+KK4J0v0RTo+VZ1j1GcHMyjlVSL97oh7Pk3x+yVIQ1BXA'
+'42Tfl8fClrTYARL5cWxYbxyTEM3ERpK/5gpGU7ViNNXjEytHE1h2V/TcFWrFGaITLx0MuN3MGb9/xLe/qspfOeysqqysZLo728r1'
+'Qn99aKlzzuF3Vgk+WjGjb/0JyIjWGNXD2zGj7a4prra46UiuP1prszW2iRPC4SYhnY4cnA7Zgjk85HgNZ2NX9MCpITOYWTHrD+l3'
+'CfMRTilc2FAVLNwWtGwP6ravOzF0dGJUZGKG6OsKWxcv01kh2EEalFhGCiaKgkNHzgZFfB8bpSaNum2wrD5gJepflhKReKpu1Zqq'
+'xwSOo1ZpjtVr7n4SbzIDfumNJWIKrUQiAWu+Z9v+UXiqxiNcsvUreuiekm7lLnVcG+RSAhEa11LV2grPjpYE5aiwxl2qT1FSUYKS'
+'1D2pMHrKey8J4k3rKGk1tvGtgnY9utMQ/Tq/Qa3agsZPSzW6goW9EF/OyJ+IFA3Vy6Xm4PGaX/Gfdbxp1Ra5wiy8ZuWHrcx2mZYe'
+'/0+0VK5x1vHDqzfv2CmBGkwk7giy+/d17Uo99V3iBJaO26t1PBOqj5XN37xJnjTQdRi82CbObSAMA9mrkaCRcdtlAvLHBewnx3PF'
+'3VDdj3D9/3w93faRm3tvli2o2sOmtIv2C/aQqXCi6X1DylL6llB66WQSPE4NhjJLwsbUi7YLtnAyF07JnjlzY08wuQ52bpMZPW6m'
+'YVQwrz846A46PQtGb9iYfLH1QuvT7bej2fpItmDyfjFTipCCJweCWT3BXmfw4fPBB8YWdONIBPDUQLweXZaiNyv4k8hyXrnkJVdr'
+'HRFPRK2zihVYbU3jCSl76/gGLwFXE0xB2vY0+aKW8g4OjtzMoF+bdY3mit36A+xuLI95bXZ3/3NQTw0y4rI91PamrOxHd7zBCL02'
+'ZwDxGWviIl3h+mno9UvZKLkWOyans1WKTHaSrWt8v4DyovKi8viTN2thwIgumol41o4YpTkJkX+XXYUnxPM/NSgPi6urhj/7IDnO'
+'I4s7mqxG7lUqju6PYZAYY094+niEwp+vFDiAGN4gUi0D3wg83excwQXwrAYG/ycii7/nTylrzVE/J2vgjY5g5/3BE70LqlNS06d/'
+'ANLGN7X/whdnNoYsm4G8mfzCoqFwWWEwZSwVblksrLpVWDWnnLPNb6sPNvaECu+fMiyl5V0++MzBZw/NtIbSqsLpuZdtl2zh7OGl'
+'nK2hnIrZ0WD2XsAZGZmAMzJyLrdean2uPZyeffnYpWPPtYXzmGULcAnL6cg+ANfwlBGpqqj9VdiQ/PEdQ/QC3t8ko/zLlHHXhzD8'
+'ZlFtVf1e6md79Q0q5dtKGkJ5AdgMlVgAtiZ1hHjkXqijdWQDUMvaRlpK4ljubrEA7mVrQjb3r7ytlAygxGvLeAYUA7xtwnd4vX1k'
+'/42TN44tqJplDeEkdK7sGPdR94LBpXIYqaBN4qdQx2MhXioDzN7ROPd7KlsT+j7CI3BkXVuV/HLDXqLRh9d9XRFjouP9H8DqFnJi'
+'s/4Jx2TbiuUikeMuGSxTysXksmnl9NErptmU+eyykGGraAG40gkgGQTPpx4EiTDKsloYRSSudNTMcrVYiphduv5Rib2LEUWSIeFx'
+'zGl6xVCYkBcSM3Covfk4xv/EhiNVIifYsGnGN3tgsWTv5M7Jz88b8oKqEws1HaGaE/CwBlz88R967dFrrT0Sv+baG1JYlYG/hsd6'
+'txO9ijjIUsObSURRGC//Qr0LuplwDpBLSYicidhHDOHdLESipBfOAJRCXt8ZXvbFeFEMRhIGRoY4x4DTKlUKjbqAieYTOrAgPblW'
+'1NfPOfzoMQTlV67BKnILCimDVCtRFo2eQf9MxFzL6yGWIZXjHnnhVdzxyJqowkdOpsXvdDKnICHXanxkW2XGG9vUritXoKl4PwHp'
+'RPomUcFg27gzACz/rhBdbqCJSKo8zgrrzoeTkif1sLuoNbC7qJPWNbYWFfxFPMkp1YD8Pm13FZ/O9PpexcfAsMeMsKv5yynjMEYV'
+'IUF165CgqigpG/Pb3OMkpKUClfUddLe61yI5Hq6uJu57PNoOY6KYbq0cYRlzIuLRJRgpTc/ECtF2xjqi7ay14ntzVuNZwQuG1Nez'
+'hRcpyPcFCNEzMVNLXtszvk3Yne+ZBOV6ovLk6zQxaxm/by2Kc/sqivNw+apz3LIr0GpKTG4SSpPQnCrRZvhQPOGJ682axC9UYn0T'
+'T1TwMmuzIA0UGhLRe5yj4rNAnqKMOkl6xwa/ys3oCITvGrH29EB5Bmic7yNhuzFMPvzlMZRKJ6ZNGt/R3hxfUHVKaZPf6lMvlj9R'
+'/mQlkWID0Xpo0bJpWaFK2rVUULxYUHmroHLWN3dovqou2HAyVNAzaQuX7w+VH7lSebP/1/cHT52eb3fM5zguHAPMkZnzYvVs0Xxe'
+'1XxG1aT+dkreYkrRfEpRsHhfKKV64piIb06Hk9KCuoIECOcrbUuq7Omsd1UbP76TI7jn3xXOyX9xbHZgfsPO+ZydTxxD//y7BH1X'
+'eUX9HupnezIbLMq3zTSE8h7+/vj3frCgJ3nFktOus+SS1j1EcHfbKuBeh1fiBmmRkI0kITzx5Egi03+TL45q4SD3FgSjfesRto3v'
+'JAWbCZ9zD6dxxFEvpP83n8aRPW3TQbNKjzomYWWVPSfiPKtpEtSu6jm9Ys4N68z5mjLJbg0qC2JSyaj3ijV5cq2QikeolasBRihE'
+'Xq0mL5bbEi+W0/LgpB5wuoGkWcFHawUkFjEgtAm1rTYLA4T1UAB9SwutPQ9VVCCknbtnUZwETb3PbJ7sn7I+4ZlNmWheSs2Yckxn'
+'XdkQSrVOtIr56m+eDTbKQSgyXplBVeYacPpfAjuMV8hMNnFksj5qMPAp7YNux1BC5KAlyMHh4T4POavvCS3U3ewNNjywoOq9lyM/'
+'Io/3IvWHczK1NjMDE7qeYx4FESSM74oXJPAn9flBFg7CArnBdHQ2NHYydffjSdtatj7RaTzgeaK0fEwnrcLzd/HEfDLRd5LiiXWu'
+'j3sMOnYEp+LAelNBjkoaUi4evnA4ZMiHNDHoF32i/ZedjUMrZmPF4f/15oVDx2kcupuJH+9UyXgLZXF4YvjoPY04u6DqWm/EZdFN'
+'5f9/tkVLbFuU3SqTZBSRan67TLhNKv8A26TKdrciuk2KJNGanAPKUrgRDI7T4qbGBWSI83P47WEEjlXbmAnp7hi99DVIdBxh4/Pr'
+'I8aTN48tqDridrFNxbObZ88ulu2HzWzrLXPhwpHO0JGuieZwctYly0TL+sQWglZ6UJW+2sOhCFtziWALYUe5NlTcE2yp1oQtdeyq'
+'lYFtsmpsTYJ6FD2aOKhRrgM1GuCkc7rVK3h3hF3hmyzsanseruA5aVUCEm/iU7VCuQ7sKlg1kQlAKTE+uUdagw6gWzP+F82cg1w3'
+'y/QD2eQd5i2rBoAl7Ee7Dr+XQWMPhO/96FiSJZ7EfaeFS3ZdnD5qaYISLX51oNExnxRZxtPEq7h3BM3CSA7RNoWwlTz/OcaUkkt8'
+'AepdBJf2Oc84zrm8AY5x+IiJNzfscPNtGwlwsLH5nNZK7qvImO9aSwmdQN1slaxSBa8RXl9tTJjfKLNtpBNw3F103MqW4amT8U5k'
+'Oz/cZLfl8L63B3F5//l6UrMEC9xgjmqMRfuuOmLfxayy70rNu6C9vcU6u3Vxy56pzVNnb6VuWjhoCx08PqlFdGC+R3QAjL/jy+eX'
+'dJlTowu64kTYIeb/9LNjBwVLE0iupyTHr+Xc4sYkbZKr0BWsgpcMybq4VUqucZI15IB1mRFvENKRliClegXprVzLspnEr2MGKvTb'
+'CP1Jk5WLaYY0Vm3gS/DSEF2vQJyzaCuHdnQDPmtMJB6/PHm5lbD00PySCJb7xqLHEL1Mv5fDIqvwflj+Im6xKHH94mp0nndgxZX8'
+'saCHRCtM59oShfLfj/RsnP0U1cirhWWE4la9nOknL4Qj8rd4QTkvhNMkxgvDcrbfZiegOv7UBMEBT0CiUcQBz0YN2VbjAGHRZRZe'
+'dj/jftbz8tjcwHzJgfnMA4sZjfMZjcGm+0MZD0zqRRzgg8zTo0FjyT+r+csokix8hAMiJjuiuGGVJExc3fnTJ9/VFS8rKV3yGhYg'
+'c793PVHMdUZCS4ikdTRHhnU1R3g7cCexW/QlAm6PHwBFOLgjWBvDHjYsnrHH8/PCSWDepjp+mfXzeil+2+PBkFczVfFLr5K7H4+k'
+'rnausWLjGVrFQCTzBpcS+HkK0jyF8NOQGH5Enz5LSXmhpAIADV3JOvqX/7KcW00857bCXdVnZdxyJIxbfJHc1yHxlXvi39Av03r8'
+'m6yOuknQUfOHjqVqd9RZ8V9F6+DV9KnwrYgaUlnV429EbYXxdIBrAGF90OXkGOwh8ZDFX+YdvcAPIG0/U3IkaiZXEnUfQQyKRwmV'
+'NhLoc7v6GWLhezCa8BCxHC5nYIiILhVPAOAZu6gTLhhFvWBqHDVS9gk2xz4hV9TeOOCBzQgaiae5Kzl0pB6hj0S0Qkk2/lYPmrtF'
+'xVsPF9ph6Xrd58S5spNixux+Bwed5Z6BtC/hxG0X/EVQOv1k2eNfCKekTu2YeujSoWDqpqBlc1C3OaxNmrQ+/mjYkjJlvfBoUJcf'
+'jlr2yuLFXFrWpACwWBVMQhXaUayyj0ujjrYhmEvPFkvupCRahvY0Kv5QlsyC6NkWs1ADgkUvt+gQUB1pqD6TI2i6JSeD26FN7Tbp'
+'Ba29ZolCLkNYuOuUsoFqH5Fcz6qwWRURFZ5ojGjOutBrLJDhxPwBlxKZlogSrxK0rABJvOkesShXSsfbXqGfEB9e20FgIKIRJvgx'
+'SjDFlmy/GQRzCslji/ibUOKrCAtPrTCnSAHS2pw80bxkLnnPbJ1ULKVUzSlCKTsnNbCSLxz6QEOZMpYV6qQNSxnZixml8xmls5mh'
+'jOrJprAl4+KjACzMjpBlB1DYl82XzNPce8mbPlBSyTs/SKEsZcvZlDFtwvbxHbWgd9oQNhKjzukdi8ZCVDptuOtDYvG7e2q3Kt7c'
+'mlenV7+VREMYR2yLlxPro5cTK9e7e4LcN0Hj1R4AdzU8G82qViEX8Ssilw4tq4F3bfQ9EWMd28N7nKwOE8RU22xStVICXYcFyFqn'
+'HFbPGmLWlqxRWkbs4uIeZU/dbpVEgm2yBfBs3vLV554hd60JN8G9Fr0S7zVytu8NyX120Zev8ZckinfOvSBee/eC9D498vUHJO1j'
+'5Dq7J8mtdI8zx7wuj3hHHkTN7i8r0//dc499tn96aXHRJn4Hf8rK/u7FrzItJbCXYRrArhVMPd7QwdSiYUpZGX//HX+z4Czfo+eF'
+'WwexX8/HNRIvZdQTbxaRJLxbY9Q14D9D0G0Aiarlq8/+Cd+zI4G0uPd64YzJ5ojCNQArG/D+dUXs0pZAAQRrNjSi5+8VeQjiIOe7'
+'0ZxWLachNictHryGqdU51ud1cAN4rU9gJKIEVofc9RLRCs4mI1q2u76+kWUjRnLbo5ezI7UNxVwi7jlockkMcREdUcIvvJCieLSh'
+'djv6ABeskskBzYV+XEjr7EOwX3HfhYL+KoYtllWKpAAN1LJad0dPmdMWTSW3TCVzG+dNuyaa/tacMakI79g198CPK6e2TvfN5F7x'
+'BAsq5pMrg0d7g6c+F7T3z58aQCvspsFJNZLw+gv65/ZMF89qXnrgh6PzaYff0x35QE1ZMpc16MgQCIanzgUzd988tXD/6XmLY0HV'
+'t6RKnsqaPveuqnIN5xhfSngAM86ijWwLK+iMJEpq3NcjWt4o5Qh7ljd3Lo8/W8yXKHUXtN5GFs0DSEhBnF4oWS2rq1ZKl3ycNMGy'
+'jqxRhutmk1bJsdPW4d3XNpFO4MrA9oC4+eltEYPkqEYkTcZbPlmFhLEO7CYL7esXYKl3CgmZOky4kSzurxFEMCtghZNo6uavuH3t'
+'InM6gDc5nma6WsndkYiZLstcrCneGvkifz3oLEFgj/EvkOYCiYlhRUllURzyJR6NXCMvQuEMySbWFHdxLfn67ZcjuujlXIBu9Hjr'
+'lpPcGjS+P/EZFcl9AjVy51KsBt6AEj3nEQUw9w3ipkB68ytvTZPI9k16mjOiJvVJtJcrSIkcPzdm7+cIPx/fRu5HUO+vEEG8w/ME'
+'MZNMg3mqf7piMbN0tj64rXG+vOmdjaHyVjSkMW4MGTdPNIa1RjStQQmbb7pmPss6u3tBt31ZoU1KWTJaFo3588b8cHLaVPt88qZw'
+'avM76pujy2hi8JASflLOKsN5xctaylTwAaUyme+Y15AoSmzJVylTP75jEmiSlN8Y0a9gUopg/6LNr9tOvbVdX3dI+VYNDWG/Wu50'
+'G+/jRHIaI4vQrjG6RIZd7Enu2YXir2o1LqW41DJcfQ/dUwdpVcKyk3poLEeKhlVIHHGKt16txUQeEBimDRQL+WvVQ+KTrZn/HaQl'
+'Hv+kNeYRpwUmyQk3oJFYVbc6/mKnWMkry7OqbbDz/SmBV8454h6z81vTeFb0njkXehvz40XpxLAzUIS76gsz/+vGRUa62TF4B52T'
+'8FeE12K4TH4nJWshhUCrUCTvcoAsCOLVE92ucj/EdYNXu1k1/K5JrmH7CWbWR/MBisKWcuiHbaWAi5ulheD/xgXwDFkA72tTlhUa'
+'AYI3zhs3zhTN5QYdw0F88YSNqct6pbqRXtIZFnXZ87rs6ay5/UFd9i3d/XiSAAFRmZQStpS+Vj9Hv9r0etv1tldtIcv+peTMJWPy'
+'J8taiP3kjlHwVIDlmILJu+ZOzrXc6LxJ3/AFzfWLuoZ5XcMn6Lmgkb5LnE5dyNhNzaTXVlJ/pq/dqvxpQe0W5Ztb1PD4ZiW653hz'
+'X0qdWfmWWY1OOig5entAw3vQLPx9ikQUn0IkokijmhVHG/kNkGfy0RsBT7PjJXz8qSVUnLIatXCmk6fgPbq1zVdleTrdKp8NI1Lq'
+'XrYcy1rlxMw7WR16KuNDUewfE3/r2CTkAqqVCsqT1J0ktw2zxlhpsPZMsbNKndlrKQ0grXmn5FY8lvyNEQWsxaOXKLDvg3bliiXn'
+'y5vqrhqnAwT7xfIVrp3PY+g2dG5MPPeSkjatTkXO6SqQ04eW68U2ADQ203iHJ8BAMiGtUggx9x/kSyr5kka+/AtprXT00/nR9xi7'
+'jbJjn3Gvo91ZIpNbvLeLzIWEu4ParGsaDpeJtZbL1dpbKcZvk6k3ax3Y3SkDu+KtblXKbhiNdUrYvVYJbHa1ymOCPu5dR6Yte19Z'
+'t6lzn0zp6jh5OdV5YK2ymxXtm6iE951BWfSnKuto9H7YtXvUe0gcnyOy0on8GARAqd+nYH8vp6R+ywYVuJcyGE/b5sUduUiyI2ui'
+'a3cDpvmKZN+Wpipd6763T9f/DdjWv47JuVbUhHftmntrxNLzus0oRVlBG5hrzbYp/ldCGxTYusZ3xMu1pZcP8YSwcJClhikRnK6U'
+'RJQjsFNfpYVbuyO66J1SEa1whZQLD/1wuNC5pwnnz02hlSdTUVHB9LZ1NDOdjUiBN3Q3Ml0dTGNPfWNjQ4utmRnXtNcxtV3w+yCm'
+'1TdF9LGbovjDmxr+Qije6xLtGM/Uk0LxKggstau2swtL4I91KioC15XcGLZjHNMr+0cHxrcmuGdpxCW1QORf7tYlSBwbFfGCK6EA'
+'iRKQLyOwMUZR9XMO3xm+O/ZRL3fWyTFA33u5/czvyBG2jStZiC/gKOMhBy5bPDqOt3r7XOPOiKW9tscOw2lnWx5otLfXcQ8RK9g4'
+'NWNEM+IL+F1uYIZcqPx0+fy+iPY458WLZ7lpTGGCUevqZu0PdLTXtTTGzgVE1IPugO8MFyBcy3HviNPDjWLkeTLr6MeTeDDxi4ql'
+'vxL1TIiOuTqS0ed2OkesFonFoFGAJN4DNN1H8kU0qGoFwCKc0htY0k8x6CKVoWcMt+ucM0KPRHQAZeSmq4hqBPrBk4sWqWGEVMyS'
+'unrMuQgU/D+RjLyuIGJZvXlZsT3pwFJazrP7JhvCGTmXey/1PvvgZJNwUD6Y17FgPB7O23j18JXDobzyybbfZmycosOZWdPqS2em'
+'lOGc3OldV7KmNOHcvOmWK+VT2nBe/vQDV2qmdOKX36ZlXN57ae/lQ5cOzZQsppXNp5W9xr0+en309S9e/+KN0VBV86+r8CDCsdPB'
+'/qH5Y0OhqqGlnILpoRnf3MlbOTU3U8LZOVe1V7TBTXVvHw7WsUH2/oUH+hYfGLz1wGDogTPB+11B10iQeXghm/tISeUeWtZQ+Run'
+'dO+nZb64ZzGv/FZe+Sy7mLd9Pg+YPnWGdSl/01XbC7bZnaH8qmkamnt135V939z/WuaitWbeWhPKqwmXbJ0++pGOymYunQ9nZU/n'
+'X/ri7MZQ1tY5eq70+4YbD4e2HVlWWHLKlkq2zjbPsTf3zpe0Th8N5xddtV2xBSsa3u755am3Tv3sc4uNp+YbTwUfHAk1Phxs4ILc'
+'WHDr+EL+54WUC/nlS5srFjfvvLV559LGolcKXyqcS/8h9+PR748u7m2e39v8ji6090SQ6QyXVMG/paItrzS/1PxKx0sdc0dDRTUf'
+'JKmLCqcblo1UQbFQXBi7Bk3Y2hPstS/29s/39gedZ4MPuBfyh8P5zNXWK61X25f1VM6Gq+Yr5mDJ2aDHHxw+t5A9Gs7Ov2q4Yrhq'
+'+uAETWVuWu6k0bPBsQvHnmq7oyGHkp/QT+14yvxPQzRlsHxUCMP8Xk7NJ3dSqfxiYBEyrOHNpd/UATOQYf3kThHFWD+kFDllYnu8'
+'Qe588GG+70IzptuX1ZDkE+Coeb74wJIxJZi+e84xxwZTqxeN++eN+5G9SDpw14ca5i/X7WkzUW9Vbzu2U/0zazk8v525v1Wt+Hmy'
+'Gp5/npuKYUX9jtZsxV9vOAAvv9qpb1Uk/apGB89/oza2Zqj/JkWJz+k0PmeQ5+yKNr3612oVPP86icZnPX7/tUnfVqX8dZa5rUz5'
+'6zI1PP/OslKLK9558S/KtdkW3v6kmXY8TFG/T0cOErJuXScOwNjQRzfwkjuBsVHDE8/YaO7BYYNG4plQK0mdvKarBi3xTLiGDNCj'
+'65nYn8qT1+1sQpcOmhWkw9r9BYYmjTrqgicg13n2TCTamwgpni62P1O2t0KuVWwHYHdJ3ux7yduZt47trFx/dVBKEpYi7XX7WYEc'
+'lM+jXzFGdGfBWjXDKIhMkxxr1K1mDbHSgNHZFFVbdm5ekxjdIpZaKstCiCyGhCil22eolcpQtUAE0u32OCLQLCMPfjlBfKyMxxKW'
+'gYSkobc4xvZ2G1YRkiaPodZg8/C/EkLSHKhBvnCUuKpFn/HkLolS0ZOuVRC7rvSle7K2ra2ivq2jvpU/A61Hn7TC+eO1/eXyBjYM'
+'726QN4jhvecCEaEv9TkFd4OyHvGsvDFNYheEpFb++LUfj1t7PcRix+VHYRl61PXjCWi/N+qlt98fgE6PSbwSekW/vHqJX17SAcyx'
+'wjUvJCHWQMRHL/GVKHip5Rsy4vDhHZSJXQuXE7/9gqmRe6xCaAfvLpG/9sPh15MBQ+eJxNCkQqBb+UPpvGNfweMxLxHkj3lDJ3mn'
+'/zhflfo4B8JupwNtnaTugwNo2Cd6EGZkPQjriQdht9c7glFojFvhHeEN/sZfiHdslehc+iqD+VKpXR7T0Sm5vpm/CNXK1NoaEpSG'
+'STr4G9viU8Wddufp0phfyLr1GCeJBoEUu5qR4unlX2KA3NR4dWJXk9KmyKgoAi9C/r+7OEcU0vEKFXQEQK5s4JUyc6L2eY5obF/h'
+'k5EvLxNVDip1bpC4q7wmhsH3a9/jdSy8G9vHb1/7cZzeh+FV27z6Z2NZmX756guvyih3oKDXmDpYAkSDPMs3QVQXP040PljMs1Hv'
+'uG8kVC+9xjfta3zBr5KihH7waeK6EtMVMVFF+2uiLv6N299+GVr8zNf58l4TmytfhFg+Kudjyi4cruhIP08aMitqwAMbYkxgbFLj'
+'WUCbNZP3/yvHAyb0BPw3GODNgNx/I45Pzrrcbp4HQ8k8L3f/5ziWjLuFCbPJTTldLe2N9vqjjfWtdrwQsfO+2jarkdsdZ3Aa0ffD'
+'snURj0O8CksZAD5tDybai8E+ogLgPXZLOTtFoI9nzowrmDNBAb5yILi/h4JKVJDhH8lNh8vpQGUvK3YnVS/lbw/l75xsD1vypx9e'
+'sDBLWQXPnp9ShXMKruZdyftmAXBeyZloCrOsUGScpO8oVSmpQOEXFl21X7GHCiqn9L/NK56qD+cWTLuuVMJD4cbgpur5wv1TzcsK'
+'ZcbGpeKKxeI9t4r3zI0Gj7Ch4q5p9GXMlF595IVHvvmFOf38hv2LhS3zhS2hwtap5nBWYSir8jfZzO2of6NTQXtf8HMDd5SKDNSn'
+'W6tet1y3hEqrg+nFf1tYNa0I5xVMO69WLytUBcVLm62Lm3fd2rxrrvOG+v8j703A4rjORNFe6b0buqHZoRCITSAko32xjAAhtIBE'
+'0RISsqEFLYSFGlzQQlLsGCcTG8VJhGzHQokzasd2jG1NQhzfhNzJOPLEmSgzfjPV7la60+H6ajJ+uV/enTePJHKS59x3553/nKrq'
+'qu5qGiTFd973HKWorjrLf06d82/nX759JFy6I1C6Y76s+tW2r7fN3jfr+fZmJNaEy3YGynaGyppQa0ROiRT0RgqL/ZorXdN7f69V'
+'5+b9xqYoXrPgVGTlExho9tAR1tXNw8CHV1pQ6bMK53PywzmVgZzKSEExmqLCR5V/0GpREzsUBeULbUpFRtZl4yXjc2ZBygk5VoX0'
+'Nb8dBjnnj0iUIfJNyS9yKJBuSv50u0hRVoseFa78OVWGHhWu/NPtFVypwl/kFECpwj9BPGgs1WzGUk39bMNsPWvfGDZvCpg3Yalm'
+'88ejT4JU01DQ4lS8Q2XvWqF6Z2NDMfrxo+wG7a51mncLtqMfP85ztmhUP16The7/boVx11rt39Vo4H6NEu7XquF+nbFFqfu7+1Xo'
+'/icKJbr/iRKe/0RjbHFof2KF8j+xK+HegZ87jS2b1D+hrC316p/Ua9G9vFwzp/ozHMcsw0J1yfFA1HBws/s5TroR21WAVGFdYjQQ'
+'DbGOEKQcbSyMHC2k7uiiQaIZVW1XYakFCYWiUmpatxlHUoG4+fv3KBTtagqb+6H+7UL/Mup+1Ds27KINPBxWxM/Xq2kTGGclVaha'
+'+HpxatVFY4Psf15QKucuyscXLH64Qtsk/HtmAv+u4UwV/zEl9z6yCGee1i3IT7TVlSaj4k1rSGs7TP6KOPP0tvMn43kqsddComNE'
+'Am8l9qzAjIzE60HEPEVtcW0RgxMh9InIpwN4Kd8rQBIvfkeGZyFBuQ+1HqCA7wCyzzEDiD3g7ejgB3o3gWktun8znjO5xnEisk1I'
+'Sj4reglU/2URT/T8FqrXB26SvUYw08M9xdmkfAu3hZkCzEOA1Vgzhv5oe1szKvAKLvBlgd2I2cK8zlnNiaz/ZJgH5tswZ28Ci7hB'
+'xowl3rFFjj9cGWM/iK9AD1ePiWNCcBaeqvTkPEgsigxmRDRSTiPmZCBlN6p0IgeWCSHu4VH4eVQ480+wkXPKA8v8ClV5GBiFIaWg'
+'wC0w7EiqwF1QKAp2QVZPS4sq4si9vOPSjqCjbLJJiGo+2fiLrNwpZcSRyWaVBxwVM2uDjpqfZxYg7iCjcH5FdXhF/fsrgH55A+ua'
+'2ZajwRXdU3sRecssnD747Db/1kDpupuOPT/IvaEMbN4TduwJOPYsqAwSwgusx74FlbLYrYy4j7N9jwTcDNs7uqBQjim7VAtqVeER'
+'FaLblfctmBS5Vb9RpOXmLdg56s6WdrMP9bC9g4GHHmYfHAplnoaoiYi+P7//NxUKZ95CpYyicl1In/Pb7ZiA5yhyShAdziiMZgJp'
+'zkCk2clT658L1NrIUesdmFpvniuZc7D27WHz/QHz/Zha7/h49ASm1lTTRsU7ZXlNTtU79xei+78t1sC1rLipQvUj9RZ0/67T2FSm'
+'fZdSw32pEu7L8H2FsWmd9t21KrivV8L9Ovx8o7E5V/1jpbU5U/3jTC26r1IxX8HnAv1uz2kkpSrlbCVCmDintEtWgtteMmIssghW'
+'06LwW7R2s1r0Lo0WKfzgnUTJtHi7etrQbZbUVS65LlgpJ4PJTFvuGCYrbbtjmNLpjLh+Y5bTNhkWJiNRGVuHnTEFlWIRkH85Famo'
+'V7tLJYLYIYE4ZhFWsoSWMuksyHlWrxKNQtqeNLSAskMjzy5twCxETBmK2a0iReoZdIqtBOJnv0xRldP2a0wuvwZ20lnELvplyoUD'
+'wmMBunL1yLmqqImEiO8Z9J4YZl6CspwN9bep/eeo3VgpAcUh5+k5LJX5cnCBRDq1cPULV6NGQtzPD3s9PhsueOllaOkAM4xP3HQj'
+'5IYD6dIrlGA/iooMMO7TELyaM1oEoLiCX7oKpKfD0+/xnKYah30jw2CdPeQePN3TN9zv8YH+/Jdfe5ba7RkaocqpFiRgeqLGk+hX'
+'zwDc81PwdaqdT0HAmYczL8Ko7eT1X1INWDVFk6wDDOT38uVh2ncFACBvG4e9Y8wwgtiN6kdNJDHDCPyoMmHLcOZlIEmvwAUMwZlv'
+'wN2rGBk1NbS1NHfgPAE4dQNxGnlDZOT5Bja2E2cV4Lvw4YDgJlA5uvvGemTyltsha0/PaY/X13OKs0pnfo/amwJaV4tp3bzFLjEE'
+'B7vLPU/smddbWVv57On3Ngb0NP5RNtv67uGAfr/gkScYea+5bg51Hg3YiI1mrDo1a3g3O6Bv5doafg9VdyVWr507Fjp4OGDrCmmO'
+'cNXhceWc+b2WgK0zpHF96KgJOlZP7Ju31wTtqyf2RuyZE3s/0DkiekdYnxfQ572wAYnfc4+G6COB/KMhffcHOrvk3Ya50zf23tjO'
+'bjsScp8M5A+G9A/jIlZM2PYG9NQt3pWGt2xn8zZcPx3qPh5w9IX0/RFTxsT+RJdDgW7Y1cugGyAk/HnohmIJdCMZllAsgW6Y74Bu'
+'KJZLN+LogvkO27XTDilMUnx9x+0Cpk3Wbg6de8ft5tH5yWhgyroFdGFS2puqbhFdfMf9UnRJ8vWEqM6KNubXSinVefVt6oDH2w/n'
+'CQdIuKLRaAaHMsnznjHmLKE9mQQLv8CXpHYPgnvmuaiDVEAFe06SRz1ruNLPzFJNnpHh0cFY6WxSup88Tqhx+TOAyve7vWC+DPrW'
+'UQGHww9fPmn3O0IRDpj9JDISBMM5jbEs/umz8pSsYWiIcoFcxZfAQpbQ7cvP4xJimmoj5YCsYqTtc/JUaieDqHIfZITcT4ybhbL8'
+'C1+BiDC2eLweBlxWBQqJyJ+Z1BjweBEt8GXzYNKeMUrqtMGXHPWMIdrL08LPo5IMxAim8cED+CvATzj5ELgABOkufBokdrga5T8X'
+'PijifRl9K3CNr2IZkqOviFLzTloIKjjiGo1mSfIcjXKPOaCefBaDL5xJ8AmWQBOMPx5X/CPyUZ67gr4hAmw/mtuoQaCNnP+WLJX+'
+'LU+qq5SYEos9dzNFlD5GX/Voy18D+tqXmr6yG1pDB7sC+iP450p2/Z5QB/yUEkn+ZVvo0IMB/UO31Sr0Mk3ycvbB9yoC+g78o2au'
+'HQih/qhMK8Uzj787ENC38U3ueg/9OiRTsILduDt04FBAfxj/rJ17KEQfDei7ZYpWzlnfO4EoO/5ROnv/e4jmH5ThEtgHXKEH+wK2'
+'/pDGI6LzW9g97tDgSMD2SEjDiJ5Xs1s6Qkc53zHR8/LZU6gH20EI2SpQ5agWH8BVKaP6vuHTp93e/lGJgGfjCfVuDXF67lDImMHK'
+'EG0vZKMEr34Zhj1F2r5YlBcBLXIxUzZhU2bsNyYb90WVYCFRjLWdlliLXG25hH6iRNCxXJsxM+mudNmxZyY+i4XOB80rhd1FZOs6'
+'l1RXFXN7FUVSViaMdYPEcFzG2sIlqzuV+3qIjSqJ/zJY1ynK3d5dmgiLJBYcaiFmx7D0vl0aSS8Vib2geaiS6VubZJaX8oW03rTu'
+'VTJt6mLxx7DJfVq7ktZ59aKnadg+RmdV0IZ6dbuWNuJ7U73aa6DVXqMofhn6It218bNKm/HKtoH+vLsuEQJiMu810jbQNtPp+JqB'
+'04vbXXp0dbgMUMZlRNfMOGizELRO9Dy73uY13au14TLROd1rEyGlcwVnrfREvXuLsu0bgjY8r40YEWsgJxNOGucLYULzlTcStNBf'
+'Fo52nyLn1m/zR+Z/hdWzc1LF7k63V3LEHH9mfeuVl7Eu+hqpjBt6Oe7s/QXO/5vokomsKhzaEwheEVTOT/NK8JgbpsgxnIpqgJX5'
+'iBPTL4mE/f3N+3c2d5y3YxsdurOhramho4mCZHkco/OVCczkAMe3D8w2tlDntZjf4fm7byS818H7ytEq4l0Km4/65XMvUMQiAVP7'
+'TtDo80froODeUl1NMaBN9A0TRugaKrr/n9+a+Oe3PvfPb6EJ/fuL1J6fvv73L5BH1MLXrj6H/n+Z+uXcFVQVKhjxyKqrO3/6dWr3'
+'P791cfSf3/rqT1//6Vvo5070E/3CBS9dMhp/+cIMKnjYM4SoDSQQ24z6hMMBI1ZwVFfDZPFKDqoRsQXgWo/HsHD14veA5amubkPS'
+'O0DdizUKvfzrJ5/j67c2xb1+jhwIVFcTFgzeVldj/hS6/uVXXoRXiCsb7POMCh36isj0QeWvvki6bgQbZqrFRwCjzpvvW1e3kWr2'
+'QuiS/vNGcl4CKU59YOduvPOgAClCBqDZegrDPOTpg5hE1PDI2OCwlzruGRoeR5CRk4o5YL9yIcXZ8GmSwewq7/GH6P7I0OAYsx8H'
+'soJLA1wewGYGh9xDPk8znEPglGfMQbhAoACcpSV2yhDVgAdi1CIk0wQvfhxrA7vQYzdZkgwJnDqITQVkQMaqlCpzVMc77WJ9DQ0t'
+'GsBnscfNDIxid37mMH6IT1Cw0kaLDZii2uPufsTLG0m6cdBvRa0xKwYAI2oaJ4us5/ToQBLDBwOxTes73c8UoA3zHjCfFLZEv2XN'
+'CluLA9bisHVFwLpioiViyZjYdSs9+7L5kjmcviKQviKYXjbROq8zTm7+7Kdx8ubpwRnllaFw0fpA0frZE+Gi7YGi7QsqtSFjPitn'
+'Ote/9kpBOLc2kFs7c2L2eDB3czBry+Su24jRs09VhPNrAvk14fyNgfyN4fztc/fNjYd3HAjsOBDecSSw40h4Rw/7YA/rHghpTn6o'
+'S5/KDutyA7pckTvl1YIrBVeLrxQvKBS1OzW3FYpGzQHN7+BPhwY926mh4c+qTnhlcGkieuuH1lJ/S9BaM9Hygc46L25jpiKkvw88'
+'ljWF06jH8g9tBdOHg7aVE7sj6dnh9JJAekk4vSaQXhNO3zCbhubAnDtdETSvmGj+VUVdwFzKrm+daP5g0wOso2JG6x+f8QQy1rG7'
+'j7EPHmeP9bF9D7O7Tk3siWRlT7R9YHKEcmqDOXWzJcGc+kj+A6GGI+xRd7DhOPsAKulhc09MWhfSVKa8W3ml0/kLCtXK0lulNf5V'
+'Cwrl6tJIabW/Ct3VoLtKfwV6W51+Kz1v8tHp+yKmXNaYFzFWvr3ptaIbBWzlIfT2sHLVQpbZUAOBHNJvFym0+rAmM6DJnDp8+dil'
+'Y5d7LvX4T809HDo8yD78SPAww2oy39eM/vE2WvzpedhTOir1lC4o2u1Q3HAYd5eob1BKdJVouFQ843zfIkG1xGGcIDAqCfJEq3AS'
+'IWYK+35g8oOEqF1YlopqsfJSJE0xDhV3+XdYv4XEI91cHjRXos+QVzx5cNI3OTC5ldXU+A+jC2H79f3DfT6QxlGTFlCEQvjjsXMj'
+'nlH58537jctl/0Up3uUZ57QlsGXKJD3ql1J3vTqmyY9pavDJwCpgXGKan608u2pe1K9VKRILhJOULilT7FiEQc+WmGtnyzFhtLQ1'
+'GXZfkgMRYM4XsXAFS2Th1OJekrB+1FLmGIfeWMQAu2OljHAhDc+53NoxL9o0kbBhhSQ5AnRw8hNjvJcy79pUQseyvmKapLWq5K31'
+'l6PWVsWPe1mQ6yR91coKMRqvXtRO3ZLZfxmvWqFVg6hFOU9aQ8e6RWobuzcmYERTERIuOjYvohwA/+Stcg4KXTkSv1hzx/ZFWrEk'
+'acXgUkpMlxZthTZiZxWryyIOUN3137b8gOCXlN/NhAVFc71Y123q2LF4ABpa4bWJhDyEy7sbBEyU59LzOM+H/nrTvTZvhisjibuI'
+'LFSujOVA40r32l122oJDYDva/6W7UWjJ2NEsM8NW2kanb1YttuddwhfwZroylwV75nJg794ltLZbZuXvldHf7xPu2hN3mQB1lqjl'
+'A7Kn1Vl0Bm3frKLuAAZXFvrGfE+iue+mhRJ22sGXUCm8TpezwyXTjjF5RITuwwk7JtuVLVEsZLYr6SxvTmztg6Itya5yuuwuhyun'
+'64t0NjYOFOcPt5Bn3tz20iS1c7pySH2Xfl2aZG92yXAduei7dy/q4JRiXXS7ZdVNfXJP6QKsgCmsV3vzRXsSrVJXPl1Ua0Hw5Lts'
+'x834d7HLRlO0QgMKnZJ6NXmbckXni3F7ci/5tqhgsHhMpHpBmMGb190jiikAaqM8V540ak1KTJW/9H2FTSDzGvIGuL8iE8gVbUTT'
+'c0lW0/NDTnPzOaybIHqZV4SIUsTY8Ksk3FSNYBr4FHY4wHfE8JA0R0L1vRjvJ/A6r+a5JoSt4nwOkMAMLD0Dm9B3BptAfAGB1+o9'
+'4x6CtO6gjNgFserHIC7XgSGPe9RDEYsPyk31rh451wsJIgdHxsCHCJ6cHxzppSqxhcEg9gHqhVMTKFhD9TKeR3yDjAef4a0eOzuG'
+'nnnG+qpWYyXYkr1H7oWHCNGGcR4XIotI4hly77wuXop9c/FIrvGqvJcx1G8LUQwlPilPysDKBXu8AwixiiYJnEJ0YfjoS/MmAkUV'
+'n7f+PM1Vb2x3tXVWVldBlgPs37bU1rCHGo4ch/U14O8U1eIWfKtilqPV1VjfR3V43H0nPf2wJo8M+6g+NCach/S0+yx1vgLczipH'
+'q1ZTLpLkFHzIYga94I52epjxrP5Ys3poeADHh2C+RIJEwA7tZEACYo5gYdE9MsIMn/H0R3XcUfP5F5LEY+BDUJAo7VwYCvJj8VAN'
+'Ndx+6hGKoSoy01GDdtjgwKDXPdQjnnpJpAfixfVFcQIJMZyxNBJ8CzUC3ALMPLxxcMl0L01Bwf8TDRJnpvCVx77fSbe3f8jTw4vg'
+'xOQXfxE8ShzRy/eygIaWhONifl2x7S9a9vybOcHEWV43Hu94RUKjfo9HMm/HRxStrvaBHA/hP9HtTqxRpUbdaK1Qo74+iG1xwjc0'
+'dK4EFLzPfptqHBrsO0VVSE3iKkhiAmILNji22lePdadYwX10cISCKGbuPlS6JoZFKXDTRLsLTR9zjhoZHvSiepv5ek8jYOKRLDXo'
+'RZ9waAg+MFU5BCYBI3DyCfre3t5e469v/Y9///ePNXBfdR9jU3HOgPEaULAwizoamva3tvV0NB/uaO1s7oG4Hc1R9cjwSDSf+7bk'
+'hJvx4BwLPWQJxbSnUT2JATc2LNKW2qFLUD9GDbC0sL6TxGwDvpPZLChTs3mNalQPEZSJPSCuMtgftUDMRbxg8XPSFCxo2Uwo2EL8'
+'abjM4qAu/R6wAhQFOgEFBAN6dBJCbgB7DgjRTdqwdhbmkhkeH+wnVuclgtX5AxhkMMkrYDJVfJgaCwnf3MOFGcFRWw2wq4iGN21w'
+'tAdRz6gW/B3ORU0ImfWgzzY8jtCPnt9z3Liw4tfGj9hDxiwOcILjrHB+cFELny8VI1RmEuu68QLCExRVo30oCnjyFDRThfEfpCYk'
+'04zD4AyfilokWCFqhMFAUF00oNVYvY4/8GhBYjQUmdAotjiEwOxCkwVREUaPa2S10fOajCUqjUOaXgh8bsM2etPjoertweLt8zmr'
+'wjl1gZy6WV0wZ9OkZV5f6m8J6beCWliiXr5ovmCeOrygUBQzYLRvGFUtSXN8C/TEVCCdCqdXB9Krw+lrZo5PtEYszos9F3qClqKw'
+'pSJgqZhJC1rqJnZFzFkX2y+0B82FYXN5wFzu9wXNtRPNvzJl/qXrGyckQBzGQHRhIHSF0wNhXXlAV84ViZgdCyqFpV8tpMaxfWhC'
+'wIVNJQFTSaj6/nD1A4HqB6SlR1Wi0vZivy5or5zYG7HlTOz+MN0Byv7pw+HC2kBhbbhwfaBwfTB9w0TrvDM37KwIOCtmDOHKrYHK'
+'rUHnton2D0ligAXVZq0tkpF1Of9S/rOFk2lc0g42+xB7pJftOhXSD0WyCy8/funxYHblpPkW/3qIHT7Des+G9OciOUVXbVdswZyq'
+'mYpAzn2Tll/Z8v2WILVt3my7uO/CvulstqydPdB94zE0Jw8qm1ToT2kzdqrYpYqY04n7QcRsv+XMmzR9YMqYX7VlbiPrejC46qGA'
+'uXJyz7TJT39gs8/zA/T3hdKrI+mZxPUwku6MZJdM7o44i/xONMgLLR/mroqkF4fTywPp5f7x2bNsejmb/kA4fVcgfVcwffeNit+p'
+'VXnWyT2/T1Ok58VafTiUvlbc6nx27uXxS+OXH7306Mu7r/XNVrwxFMzeOrl73my9uPfze6f1M+veN68RlfLvnjkZzN4YA2WyZT4j'
+'a+qkXxPKWDmTE0nPwUHXHw+l1/1BrbCX305TOKqC9upJ3QfltVeMs5vR1Jmyec8TlSJjWBXJyJ3e6N8/u+lGWWB7O5t+AH1+ixV9'
+'/rxyf38gd9WFPbdixXtR8RwExMDsY9dPsuntQlkqnFsVyK2a3BPRm0n6pQUzJNrAyR4+1BShfaapwHs0pMm7Zc2c6prawxYdZ819'
+'E80f6CwRvYXN2B3Q757URkzOgGlFxJzBZneyrl7W7WHdJ1jXANt5kj15ms3yBszeyeZ5je6pfU/sm8qeXnlTQ/2hWYkGezNj5Z9u'
+'l+OQmBqtDUfE3DA7Pjs4x1wvue5grc0h/S7J5mlWw+bZpQaYjReMXzDP661/WjCgyh+PtiAsdOO+nTY6Q/EPqoY09Oc9Q0Mh+vO/'
+'VTTUoz//lGenFep/qmnYgH4EFUbaqgsadXCfYewsUAfzN3Zmq0PZWnQvyVBo5o8PHjIt8/hAlChBEgU6RR5CuTgstDJOradZLImM'
+'JONchSJlRraYh6BcBGrIUyUS4cEOyJ5YSlAd5GNFrH1pNiz3FEqNBEotCSwqUvdrSW52Lsxo2tKhxFnoF/EAlfP6pHWiDPXLr62P'
+'qahdemEEq0ElfU/nzCCZs7S7GKXxDmrHRmnq+jyEBIVv1PVVHBx01z0YnRFbGplEAUZB8adrV9Kg9DIneW7Btaz1hrj1ZIuPepQy'
+'yCpXJ+H4pXJJoVbjai8WbBWvaxww1WsuUrjMQk//WSEK8dhRLrPeZYKXuswJED+fsp1Vi7XjtaSoXbtY7ViIVHzIuSUlLGtlWrMk'
+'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'
+'9XJHKLt1Zu8ypUvJvGNJX7RYgxYr+A2j1zoiWVvnHPPa75yZO4Xcif3ygkhBsa/8+klvp7+K7BvYhja0yTdHNrfP1cwfXlZRmXvk'
+'y2qZtXrZIEst/qVMnZq2nCEzZXlzQikld7JW+w77Lt84GWgMdL+8OZS1fWb3MqVd0YELvZeu93gP0FVO6KzgdNEu97JCnjkhv1tU'
+'taxDx3pHpkLHSoNj5YZSSr+ulDpaxJzlvXi9LmSuuGMp9J735Vx/yD8Y2HjrrP902LKFX3ckUH7rZNjScie/yl/s33urdk45d/Q7'
+'xlD+zlkdulWpOXcyVi1mrA5mrI5k53irrhuXKXlecaS4zDd0I99n8o+S8YFH0Onvkm+PbN8zd2YhFd2enA64Pavr0e3JLHtHps7M'
+'Ws7Qxk4XyW2dL57fc7tmvgDNcFC+MbJxW2AUOZMPyDsodN05B6i7pXXoumESVWbWe+jC9WmzJ0K6InRDdal3jOZFY37QmB+xpM5W'
+'XTNG0prniuf2fKdmDubbLb8AnNepF6m7eWVokpSCt2WqFBOE01bNXnxTWfHevTNyWUbBL2XylMyfWDLQAVMyf3svO3ZViSwbPWR5'
+'as5PMrLRqtSc397LiF2VJbPkoFW61J8YLWiVLvV9D3y5r62t36eQ/WBz5b502YKicl+pbKGuZF+T7PXsIqRMfqTQ77MofmSWwzJd'
+'v8+q+FGRHJal+n1rFD9qkMOySb9fpvjRdjla/lih329R/NgsR8sBhSg4xTaqwFi0Te5SdJdCswWX8iPs3E51rxPliCXr3L7inuuD'
+'uwmjJrY27wenhnrIxGil0qYSoJXquDi1pvsxEU6tReejqyN2rL5Jgfw1Tbpsz3qw2u16xtY1ckUeKQflNhPyJj6Hs0r0Ngtnq+tt'
+'aczvdPSbR5H1HIoMv1n/JrvJiFFh3YGNBI1Niojn2HKb5S5tg8xlxHfwWcLtaTdKxgxFNCL4CvUxBRxq6QIKnn3cTp7TSo5SwBxF'
+'lvgodiPnt5kxg6akZ283biCVqR/BE+/W2ZBXpZSJn3pVUad7AYz1E/cDUhevAKXeDj2GwNLfTlIVoyDrtRhPfebzMZg1Y7fvGfVM'
+'jLsvR2PWBfxu0SMrz0FpCkmJ9MPBsGMC/sO7CmK2kn//4s/eVwtw3yk9gL4CvHdKCSuw2fG+An59VcFY6e5PwIIDtd/FfCgvfRJD'
+'zG7nBfdzFLOy03lpwvrTL9xAWz44nwmGbStZ7BZNwZtORXAeqwD1Vo8PDXmcE4nhW1wFsqRwOS54UqIsJ8Z0grYFePEtMJ2+TtpE'
+'GE3TO5HhdOXk9K4EZtQ47b6IVJhb3grJxKo2Kh6aO9vubX1m7/1gul30kRNh7QDGdKv8q/3nb5X7s+lGN633TO8gGC5SrJXXDb6p'
+'UHbjlcnAJFtWcsHr8CmvD3uP+x7ksNbB+cb5E7e3zjfQh4/QdshcDdr76CMO2jEIbGHD40HnOXrwPJTxmy8GtRefVLytkpnS7mlj'
+'+jLpjdM7IhrDjOPjl9DhyAV46+jm/Qvt9OGu13ctbKI3HgmfHAimD4a1zjsa/cy6j1+e3RnS5KxgOJNhq39SP7sjqM2+n2oSoYZL'
+'ZfWjVfkn/fh71I8Qk2UisjZTvUJKOyBth/Ehm4VH4QRaRk/Ivjic1ijQDXmgcYg+5dalAtkX35OB3c5HloFR25bhSkEzZ0b12DDh'
+'u8xo4hi+7VUuk12HcbFsNIaP7eo5OrI8ewqO8Or5CK/gTPQk1iuIcVvZazfJ7CYR97fVbmKaxQPxWHGTmbECvrpCK6DEVspYAWaR'
+'FWCWYnEQPP3VtrIVWQFFCa2AZEcpZ46SzAowr8gKMH/EVkBFjBVQyVgBPSuyAthIKwSrBwkO9OHMgKcD0WYACy8lNAPwbtEjY8yA'
+'v4bFv4PFbQrn5mNIEWAdglqCmTCJLYPpLxJ8kW+Y0Q86Vs/jk+6/ZEPI7m9zFaV6YeC4731Fn7USx4er9Ei/4rzWPmw+TGn6SMiY'
+'WBRzCia2zFsU7u9guwXO6t8r2JCv5YPaDjjaCy2f3CGZyJSwSJkS7r9RJAsDk3YYn1Uw9ORLyosjTpf7u1Biaom2KzjT4m2KWYTA'
+'tMilVmxaRLTOiM40Y2bpeIxp/3pmRX6xf3I+M2jevWjeHzTvX2hdGHl9P338dMjcO6O8Y4RQbvP1/JCxfEb+VtO6udS5lu8XzBY/'
+'uxeZHfrrZ0MZtXR6XdBSv3BqRhUxW2bzrzy6aN7oK/Z13GhAPwJd2E6JmNNnhmZ3cRWwLX5HQHdrzH96rmlucm4YgwzZjIUz+7Bv'
+'90t7A4457ctnQrVtdM2O+ab58wvZtz82f/at4rJZlVf5tNG/ljbV+/uXVVTK2rcVSp0emTAGMGGyVmzCHKQPgXEUPHR04RK9sTvc'
+'NxxMHwlrR+MaMfF2+IjMmBTWjLnzx+Tmq5OWtiSeQZvMEOKDRzZlLhL9fBdLzkzQQfKuTV3HJurqMNWQyqVPFi62qXFKGfSNTtwS'
+'ChJ0M+Ik6ILpM0GMFRKmk2jQlYK2WaT5GpChYbSlSxohGUihG4nhImoglsWuZQycNJcl2RWAsWI34YQ1M/plwYaNkTVsmjTItOH/'
+'ogSMCqJrPXCBSRPTiLgw9LY8bLLokQmSip5EPmeCpEol5olbbeEnp098XIFhJWWCJDtKEXOUJFdnTxWZIAapRHBkgqRuID28E78x'
+'Vltx3Kvh07L1yAQpQSaIuJN3KWOCtIhNEFL7whkX8GdvPAvj/RzxvoLMbOkepBDdE/QgzYnXg1T4ih5AtpSN7Uqax3QllUNX0lsU'
+'6SFyS76UDgftHfX0Mingve7xi7eYRqWgSWMblZa6na5BdG2OsbFefM1SnUmNoEFlTGfSVfu+uMXrCDftmj+/2LT3Bfl1+Re3/OaX'
+'QG/xeEap/HldqZzp/nzty1AaNDZGKnqEBtLk8IdP8mPyxPkkciubMt41OjwyYe0cv0jSyr+H8+A+ZKvx77MBsADXEoFviC7o6ImD'
+'Xp8hnbdj+oHanGMkNMeHu2rFkTOb0+EeGImJBf4FTwLy7KfZQXBX3c/zee9y0moYbvw15senniHFWuSv579GLMjDMNzBdmh7n7I+'
+'QNrMYMMQG6Kfg9hjDRAL6aNaxEU3OOWtY2JmY0PyOmdIRlGQxM8iXFJ4Js9K2pU8BQlnSJLU+7SVWpNLRni54cNAX4NnKYX9NnBq'
+'voC4BJua2Tins9/h6h0dGHfhEv0l3STu5TPhGCZGZ5qE0cl+VO9QzOJ3YHa+ez+I1kG66xh9uC+sdIihLGZzfVjZwKfsC7L1f5ax'
+'Krhq340toVX7Qhn7pg8sq2WGEt9q3/kb5b7sZRlV3XS36YFAA/rVJj9ALauUuk4qOmE/uvU3MpfoTTy3CLFOc/O8+16ou6b2H0Xm'
+'JcTQXui5tsHfDz10GFuzxleFTMzaOv+Df3Vgth9Zqy3XC7zmYEblnBuyERnrOGLOmBmeHZk94T3vy/CpfZd9ZwLpgcOByy+fDHTS'
+'xh20vY929NMDY0HHWbrPRdvGwxcfeVtBZeh/JaN0Bmxb/ipNZrRgtpdtQe22GcVdactyLn9+cKHx9tB8N72xM3z0VDD9dFjbG8eq'
+'lB78ISxKyQ7n31B8eJqVHnUiYpWVz20TpFGhvfSxI2LsJHmiAjApqMBGCdrSyaT0vNSZuaioVj/JOoKL2trwKWGiEpCcRAUeNrDj'
+'5YnIWkSNypRSUIxNKQBwODUuSrpUdhUnTjvlrro07lHQeX7AOSvizqlGtryclIfc19yKrtKE0Cp/7E70FFdzT7E8IZwKHlOVxLdQ'
+'w52v1qbrqeV9BpHNx78rDRLvCmUz4Cs1NinsaoBPm5X4nWnkLMUyAh6KGiVZOon2BHxm8pQgL4ek+XyONA/6BtMcCJZ+jhrsfpN/'
+'qqvdJ8EmXSdlkxIsrOPgsZ1dXLOlKutWZs32qqntK9+rY+/+ndyObJnHkrzs3TRibFy3tjkGzlgnxokN5/4dB6BpuDvQh2vB+9ju'
+'RkD980QDvuAngL4Vbg6TACWwJHDca0WtnMjtgNy1Ksr9HTj+N+WMnVKVE8XHs5SGK9F7bTtbu3bs6bUdaT2y011DiYh6cB+8NEqa'
+'qGdJM+oZHB0enSDmSas4+Sgu7IWzje4ByqchVNWq85NO9+Xo/kn6CYd72InNEFICqOENCWI9/JJiFlVgck8napt+R5m1qMwNKnOh'
+'+VttMK92Ma8hmNcQyAgrN0RSMq6evHJyMaXI27VoLA8ay0PGykVjQ9DYEFCEjOuQNWLKvDp2ZQxKr6d3/9xgEbRgejisfQTNL1Fa'
+'mJo5vS+iMT7x8GMPP/HoY49yaUjbXkuft7+aO58S1nZGMvOe673WG8osn9G/ZcjkxhygD9kXLoW13fEGdNOnTgPP7WknRMV6hukT'
+'o2Htg8LRAvQtMy7uVj83HrafDKafCmtPo4ta1GYjne1d5dvt3+nfuIz8r8NQRVHaBUsHNQz/TFCPULQ2+22ZTPcoBVeuzJq96G8O'
+'Wte/qdwQCw1lsYq8MKq2gBf4Qo6gQaQSexQCRSW3AUu1wAXlu7CKqhM0SaoTdJKsQ/KoDP8E3EFMN091nLmUH2AuqPxOSQgwSfTg'
+'E/UABahGdVBuU7t0doVNEwPjEJJPvU3vMvB7wT22GQSEnXJBLAiJeTRWEQUXpQFcJIBsmO2C/cy4LtHiMtpSReNEUa8Y8ygd+Euw'
+'esm0G3Evdx0GghS2bD7LnlQu4riWwpYvCUcVYOJSA65lVPC1jJCF3pTlSuEBsq4sSbCt2FbSLHeZYu5hCboGkySEk8fXNNpWwxWI'
+'KhjLhAr2YHHSOcptFcwchdJzJJ2h0lYldRaCEdW2GsljUCs+Rq2tLskx6m0NzAjrBzzGGlvjh7wTa21Nkuew8hnW2dYnfqJJZ9hg'
+'2xjv6Lx0607p/qkIXNvU+e4DAlMpGj1YsfqvBqXdAkkyByVoEQbiESKwqB1k97d2tlsHMXcqGnIZY12YzaYGpq6FBYZKDAxUwlDL'
+'4CAbqZQETjS+bb3+p1chCrjL7XRaj4xybSqJOcgTFmCIBRMiIGvqOUFbSxjyACnxLJDe2tc5PmH1OCf69JP9BNZ5kRlhJUSKHxI+'
+'u/ptwgjRyR5PAAzVsZy0mIQHE/BUVxOqBUy7Xw/bwb11N0CAsQTCkNXVre6BEXSTBkkT0DrmbleRydfALt2wS6OCuSUko766mk2j'
+'x+Mm4Iat4vl3nv8KzDwwAIxH+Nh8ca+JeTZ2V7/DRfCwv+A4c1MED5Js+zzFoWhPBzBjLnNg9xcEW+asOyYnuC0vUFwR8Z8/Zt0N'
+'tHg7Jj0T42dJDykf112Kb09FttygOLYKwtvb5Tw7foH053J/ETZWkZSyr1jbxy+6xsYdg1bASneNjjk91sr6qdFzVdYaporDM+H+'
+'K36+p18izVAvjk4wKOCX4KrfgBsMBnpVKom+4mBs3Ez6NbB1CxeljQu9vcPib1VmYs+OUCzqBlR/AqxtLWR7mRzMS9CLnxiGJXGo'
+'G1MX9ZJEPjeEY5dSuC7ZUNQrYMYwx+JrxDwGExsv9oF5vEAReoys2cuYDAN3EsWR1j66f4geIT0YTQk4Mgbp4XP0kDus9EQsWUzX'
+'aF9p0FI+vVdqDGeL+jzBzJrpTh6BM+d7j4fMFdN73iquCqYU0A3b0VFKynwjN+uuFQROIrM5c9V051uG9EjetvD2Y3S3I7S9n942'
+'QA8M0jnOGdPdA4fowz1/30tnVb/UHLDN5b7cG6rZSVfvmu8PZuxdBihpBzV9YFlJGQp/VljhV/g7gpXNocKWxcLdc6N0wZ5lmXyv'
+'vDBSWOHt8SsihuyZhog+z7vLuwkqd60Ra6lvf9C6hi5qpBvb5pvna+gD4/S5R+jxR4HVg8qP5Bf5TMH8hsX8TYH1dF7zXOrcNrpl'
+'H06XR7MW+6quu+gCoACpL4gUVHg7ltN1umoCIubGgIga/cymJx4WGOXVcx0LOQsGuoVJN3tT67zLbvU2zLXMj8730M24/je9L6x1'
+'MBjbHa2JNhcHts7nzBvoxo7wkZ6g9mTMyhNBbQ/XOsfA7Vc+Z17QzX+M3mAL9/QHtQNkP7pp1/zl+TN0Y1f4hCOo7RfviKlK6K1d'
+'tO0k3XWK3nw6PDQWNJ8NK10C1K+Vtjno/jO0Y4w+fDY8+VDQ/HBY+YiI7KQHX+1mfLXmwbDSKdhaPdfAUaEkIj3h8MJ78rhuBmWn'
+'RBgZt79UnDi6HbadIsXIogQvAf0Uuz0qwUuJnBt5j5YzETjMEGqVBDFgCSTQLqBbEbSeSUuIBCmlyaT41CKbyqYWRP80ItMk2R3R'
+'YlMduRo4uU5lV9oMzQqXSrCfFNmJiqcD4e9oYbKjyW3G5AWZAkrmlE53RBGTFsQotme/Zd3pGsSKwP0ip/Q2sgqiuroD6yrQE2x/'
+'6wCBqGIK5pgc5O+DWoaCqiqp0i22euyvOLhKCHqRFuG4yzUJfL1Ihs0Rtnz2x/dZ3IeJlRH7zyfZSpsv42P2uUrK3s6NXSZ/cB24'
+'mVK1Oeb4X35RL+6j/QKxzfx41U2Ow/9FriW3KLjHt/8m25/Hf3+Vq3PDcboGp2twgNzb6P7ot+QYpZp8ln8UbD2cuIIvqjAu+oxF'
+'z4ygg2whHz6OldxRfGqfxqfxPdLt/CtCyI3c4QC3V3U1UuON4jI5rP/B7SSc1qco1gjgbQK+I8Dfg+bOPeceH3B6PL0OuLJe3Nr9'
+'LPrbMezERXdV6qUUwabRQWI0YHuhiBI2CvCoOV1PVPxvKGYxDSr+1zIJFc+COgV05YNh7RnoKr6mKbDv2+YZx7M6b6n3wesNIUs1'
+'ba4JGmvnT03vjJTUhJWZz44ElUU8aNYcVpZx9BxiuqrZcXr9zr87GjQfCSvt3OEi2syIvnW+aj5vYQdgWReXZdQxOfB1ULo91LJa'
+'lpW/bJDpcpZlap16uvWeCenGRWVJUFniawyXPxBWti5TClUKf/popKzsY9AXQPcQ9d4dQ8YvZXJVyk+0xmUF+pdQYr+anrWjWvZq'
+'tX7HRsWrG+RoKc1mDC+biI5QkSiOxEd9gO24H0nSJPEkodzmE2RTkuuYKqpzsoWVV9XVjDiS+Bi/F69gtUpDXs0a8fs5RAlf4SrK'
+'/Y8KxjQVpTi8TzGL5+BtaiZvk6V40VIWtJS9OBJQhizrka2nsQQ1+Xe0uYvakqC2xNcc1tbdUWoWlRlBZcbsKXp135tKR4LO8BPU'
+'7zuix+8hiKXJB/CeH0XcDiwJG8VSEAhAuhXH6/g3BJpAJI7WdVtWOqtdEt7iezkLjpMnufcKj2PjGiu4BJRbUnEyu4KHcaK0ebZA'
+'m9d9pGcXr2mDisSkprSsPpoc5dCWA0QeS2vZaJTFWinoZ/MiF6AB77NtbHzgTLQKqiLp0E8yDng8TS5R7v9V/Lm/hCf7ND7WtJXE'
+'jHBGDVp+PlqpwsnF09/shVeRuvHo9gwUm47Mx3+wSODjP8M4aYSrFv8Wq+PcbxF2e9yoYYSbAussMbs9DMSLvwAZ899liWI2vOgJ'
+'WRoYwZMNCsyYfrXjSseisdDbtmgoCxrKQoYKqPc2zEyFNDl3tFmzF5976NpDzz167dGwlnR7UOKmCqwyudlxo+PmwRsHA8cW1+8O'
+'rt8d1u65p5fpjGwA5IX86/kvFF0vQkqn5iJQR+kuUdOtWMpxOupNZet79wyCjg1SOx/FvRuORfVueEWzrl0me022rn2j4rUNcrSU'
+'blD2+EfSY0bgpMi6tBIzJYhU8M4Tj+p3pwk+/2QdVCjsMigwg60SOw4qYaPhQmEPlkxJNwD3coFA+4fu5iKXFgxRcykk2he/2yLA'
+'ZYmteZPYmsgqfRx/e5/mrP1oG7e6+l0jx8hB3IfJLCYIjM10Bj6rQ38iz+JlKGlUA56HZEapsPJCbBETqj2y0+R+KQqR+MaCtZK1'
+'sj8jkC0fR38SWXXLEC0ccHCXlwtRvVsusbbFLaEMwNWY31TEyIB3KWYRABnwj7KEbVrgw03NmD323MlrJxczK4KZFaHMqlBq9Yz6'
+'nlZmLvAeD5kapnfzjT07/Dl+A920d6F8IRt9gV3yTohaHqSOkg5Txwg73Cnc2fM0LobspaJtTbqc3x2PLDuNLc9e6r17KTE9WujC'
+'E2FtD/uF/xbZsjBCZJ3CY7xR2maQ3V6T29Yoe8VgbatXvFInh2Wjvm2b4pWtcrSUlgKf+COVAjzz1L8ZOeD+J3ilfwa+f5HEFyzO'
+'bu2b3M5/lZ9hHeXv3Se3zz/DwWpZtD2eGIg+cvsKj5xMELh/Dhf8n2O/4V9RzOL78A3/84f8hv2akGmNxFfcRduO010n0BfYIz8B'
+'H2IP1Q//nKAG4J8BahR/xw/i7/iMxHcsnKAXf8l9+Et2fMgv2Si73Zjbtlb2itHa1qB4pV4Oy7X6tu2KV7bJ27bH+ZKr/zj7gkPH'
+'uNKVdgU/d8SuRM4PMmMG1bjZKP6Nm3Vy351TXihIKuzOsKtYJ8SlTpqayHboVmPOexX+5sWSIi0h3Ci3aXEvFR3eV9+kEnDf5Qlk'
+'YP4KnapoXjhLjLy5j2TLKHljkeB4s3HyxsB0mYO93x2TfdRd5iD0Wwctx6NbzK2va1rTR6Qcm6yGxYogloeRM9hDFI6WJtGK5VwT'
+'sq1N6pjCTGjM2Yfz6Ps4XM6fjBJtsoeNNkoDh6IygxfAd4u+CAGJFwcYtrBnXYPxY1Iwgc7w6jetNe+rMNNclTlJdztsMKVK9Lmb'
+'EeXAYeeKSYQjVhPfhJ3vv35eMv/t1xSz+L9ABp+QJ5TBGpU5kmMF32QxpyaYUxPKqVvMaQrmNAV2hHI2XTHNqO9kZnuznul5sdQ3'
+'9KWamcGIwTxb/NSm2Qmv45lLd9LyaWP+skKWbUWOUmqxLyewOmTZOL2XEdkRrTkCuOPsGSRjS3Df9DZqP/zTSnVQuMUn5uU9SmEx'
+'bqd6iDTfpUD/6HYrmMhSDORXsQPGtVN74J8dhOl3L7HljpE5jlIn4Z+TlAOL937scA1Q99SYUIl1A/26N5Vr37uXI9lg7wDep5Pi'
+'BX9GjOD/JeTi3mhN21Eke6W4oF0l6uz+mkrfnqZ4LVWOln+S/NKSfwVykpX8yj9JfoHkd/9XzubcJbQ5sQTDKRRJYWGu0xMvdVke'
+'dZBpIM9gXTNeV4mVB1EWX71783HWLvyS9eAFp/uie1SSHbJq8jCf2BEviINP2X5ukBBMRodpWiROFGdOM6fp/m+kKuoDyt0nJeSu'
+'OrHcjYm3vEcxi5+BxN32rydxVemzzb72sLIqRt7SxSP06Fl6xEW7HkbC7FE5lpiPILGEBefD8I/uEUpSwNLll+jLD9OXHsE77oKh'
+'u4nU3sVKbZwAXNaFJaTtI5eq7n9RxGs5OSMjEtMmx6wsVMseIUzvWEeKcEgmrU0ZtbWM2aoSZ4syX23Cr76E24+Ve6vRezI11GpF'
+'9pJ13DV22YpzdTyQS8c1D7KODllHJyo8VhekoY0PTbD5XNb+y9aJESdOrtM7XINolMfKBAStox7oHjqJPLjLVsfY6AVn/ZI5KuuO'
+'iABMkgX9idz/gQRwoFeP++/gt5yUqsK5Mi/p3yqYxW/hJW3HrtmyWmZMoVMKg4YiX2PQsHrR4PKn+jfdypvTBata0V/zjgXV7RH0'
+'I2w7vmgbfMNG6JbGgs6zIZuLVrpicy7UnHIjAIXcJscxEaiakaUjxeyhGmQeKl22ZxWGDuSxaia6ZNdOHaIO5JByXQ/lomzUOmo1'
+'zEwqqotiZkZibLyEkLXbVDAGz5TCzJQqmEkNM9k0UFUlmqFYMINWOEOi84W0vwNFzFFKBUfRwVE8FPlrSPJXlX5Sh6aznRuDV2Fo'
+'cmxMlIsJVZfWUdfEOH5tmqw4MmwdQCJzeNw96vS06Nm+Vg1WZMmeO4fesQY2V7MeqF7wrwrr1vjvYWXUS7a1sQq3bIYBQ6NjTnhJ'
+'nWND8H527jy6s8vqxul4g9YhNzKdB0c9Zxra2/TAK2J14BmZ46MTn6hFh0X/oPf5IhAyeyZgeWHUM9qP5i23DjLpew74c8TpdtaT'
+'vlskc/KFL1qFrayWNMyJuv+Hgu22XS7IEmxnrg3b55UeBz7FcTeh1K1a0jD3B39DzBGe/ZbVxtw12Mv9AwVmm8E8KlYFW/gt7AS7'
+'tKrXA88KPx64Y8yzuOz+pYJwX3hukG9ML9NaZptDmvyf5BWFzC3Pr5t1hEs3BM4vljY/J7++LmhuobccpM0Hae3BiC519nhIV4hH'
+'boWRdNmGYOnGucZg6RYyeCu9fZg2D9Pa4bvp+TNaPPJk1Mhn5OGd3fTxE4s7e8hOJ+nT52nzeVp7/jfvGGSWzb/5qXnrb95Ryyyn'
+'5B5IOXoqo02t/JIaLeaMbQblba0aljnGNovydpUJlpvVaCmdW3WI+uNtKCXg4qByZdCIKQa8VAnGKOKMUQsMX64NlF0FLBB2zAXh'
+'0tiULq0AYpRkYoAsq2Y5bq+XnjAbS4NNVW2TwqYTZGXpo9rsJZ7DgIsjYA4jH1W9zzlSSAtBNIewZd/9zWG2WeIdP0G7v9RO9ytS'
+'RsDvgfrB/Rp84PDFu3+okKJ3qGXoHfCXzn7mvWedrkkJnoeMFCHPQ+qW54945eGyTXOpi2Wbnyu+Vvz8kd+4X4++MgV7ZS3iK0PC'
+'aTzVhpMkiBZltZBNzlxJOnMlFFwJklicROx0X5fFuyL3r9DaTDjRAu5Et8OJ0hWbgmXNc4eDZduYc/VgTgpjnvxpXZ588otyEJa4'
+'8SDkWe/BCgpLzA+VRx9V1MClkUE2GsGpvoeHfMNayeiBBkZaNzCyvooZzTgp2AlhKNQPOVzOMfCOrDakCTAizkFAoN2iKyrIjJz3'
+'RIpRnxGfBnaEHuO48vlMAKaAs9YaFQ98kctXS8h7MUeuXpxc8OUXgUFCiFUxr6CVTRb8nDALz99C+NO47H6R/qxcklctrSJ5ZZhb'
+'xTHB8ZysIfmPpmiNWBm9A6NAe9cw2lOsdmOGs2bFGlFfybjEaD9WsBQViaks3pFqIBlNgoat47dhxncUSTtH/pZiFinwbaiTtb/C'
+'ZBJShKk/M6UGU7dcPxJK3RIybZnefQf+3g5/bw+ZtuO/Z1c/NeqtCJqKfbuDpprp3ctqpWFTMkIJr8l30TfqP09nNdKtJ8L9o0Ez'
+'bv+70u10dpW/wp8TKKaz1tHtp8LOM0HzWFh5dmXdJIW9oTgGbxPLUKrsXoepvVQShgAUoisSknJppKm9hKRVSUi51CvuAfU4i75g'
+'nOt5YKDcLGcqI5Uuqvsz3UfqsLZxGXC/GpVdwVN1NSldxhWQdGmRmk+xG5AI/yw6O5PdRPoo2dTYYVGAInSZD9ah9UJublifgtYX'
+'o/WmqPFmtD5TUJ1pinE+YJQFjaJsqS4zmiFNsiYy3WVB2zJiKLoy2bVMinqWK9Wekli1AzGXbRXaj6/KtJhk9lRcmWnie0o26WwF'
+'6O9CCbKuIhFZl5ch6zKIyLqMNism6zI2yFxpuMvPs4w7mSZZb8ebHiW2UhwdXo2fIKHsUsY7OnnqAkRQx27DeOZKjlcmOp4s8fHs'
+'aSLyrhTpFH57Gibv0nFji/HYxCYX1I1SUZWK4mMnm6HSVhXvvHlyjm6jTWarVsq6gyLTrYYhA/uJnpWuTLmhwJ+tr64lnAr1Q6Nu'
+'z0QvVDABcoLcQGRowV/sdra+id/KruGmjylc7Ni564h138G9nSwDWafo2HxFI38I9Dc3H0dYJtyJ4S3Dg6qoKL0ypRExc13DzFz/'
+'2nRZ2DYAkFSCIoslwML2IUZPGa3t3sFxqQLDqvsVGPQK/HoNFj/AHKr8U8GVjUsm8YNw/4gjVsUcWC2w59OEgr2S4WWn+qrcNzmE'
+'FtsZRbHcWHD2cfiwvgw7gzzHpFi4fFRc+HdkZNTDm0ak+M/9FYprJ/rsdXbrqNPj/p/yFVC0gicvMEIwghbFWsHzad3kzJF0gTmC'
+'wYN4zFpLWiDVwoRa2qHRsQmn2zm4pJoYnRhzEuslilcLU8Gr8M1fMjDPAD8AzKiVLsmoxZg2/x/FLMrBtOlYOZPrskyZob0nU6p0'
+'y3qZJYtpjzO9hzd2sur8I6Gs1scOopUaM72qLqSpiwA2ETGkezdc30Ybqqfb76akzeye3ehd55Nf3+CtBPoI6HgiM1yk4rX4NBhZ'
+'ZDJkWI0mvILOzjTzaDClyNccSqmNpGeTNZeu9HhbQykFkfScK+13Uqy+1MWU0mBKKf77bnrOTDu0XKm9Zl601PqaZ1SRdevpDbsW'
+'1+32Ut5GuqAumFdP5zYEs9YsdM0YBPxaQPDaOuvw6q+dne317fSX+VcF8gIpc7b51Pnm2/nzpoV+2niYHjhPuz30xKWg+zJ9fop2'
+'fOweAOz7KQHXVh5wbZWwXFtrg9q18bm2Che081P04S7adozuPh7EeSr0xp7wwIPB9DNh7VhEk/LYI59XePd8LiWkKbufPaM4uH6u'
+'MQuqC7fRh07Rp4foU8N050j43MVg+qWw9rLAMKygN+4JH0KmYXdYeVyaqUuIDhlYA3FB9b8DOtTdKjIKj9pV6bKjGg4NbkZ++EVx'
+'pR/2xE2iaj0JY1Ay1UwjrgkUzbgRth+iDmwmppBLBcT73IislXB4AZk4NDEcVic5N6lmKNkCDArCrlreIOKNCalQaUkMagYhVz7Y'
+'6tIWyvis/y6rpLGjtekFY0riVy1Q0JIUPaM9X8fug66rLP59Rv8aGFM0ieneVZH8aSGzSmFLaaasXJt20fPb9wHfCFPcN8IDpmic'
+'6zN9JNdnkr6+AwHyDiJ3Bv0nCJpznGLoeZnZ9eiJ6AXvZo1ExYreZrHLu+rif5HQgqinga8QFbxJaU0q9F6nA8tY9PkUCu/4Oun3'
+'SlBZo2ZiLpohWbGslr/XaMQQBQF3K/qv08OG5OOO2MIF7deIa1ZchqTfaEZPE/eXQXCVmU2i1ACb2mVoNXSeJ/8OyQWJAmskUlLV'
+'/Pb7uydwJ6RmHOJSE5gEhKypmROj5zxW5wUnsrFwTGhg0u12uibGLltHXThSNDx6wclFppAhxqBLDQxo1KBnKS1qrY4B97jHY23t'
+'6CCWOFrjGrR6nK5BCBlZmWAXCXWB+e9yWgfHByahrUE9hofd34smkrsK9ZsCgAwXuHA2IpcSQYzqrzN1OiIbFMgjoloW8F0/O5fU'
+'BNsipig8Z3e6jKV8PQ+nBKQc7u8DWQPl7mdM7WeAfwPToJCgFOCOU3p8qEpPVXX1LWpJM+A4NwG9FIGZ7V22i/xOt3vczTYfrcpL'
+'YqqCQHdn4wJRmag6FdxWdz6XsN8GC5CubshbdUMOkxsCaO4gDH4QLNMUeAq97N12U0rWzMXpE6AT3CDC2aaQVjFjLED1xILFtwm3'
+'oddMnD3Xi4xyN4gG9xFY1ENQTbof5O8oZgGRF08/tlfvqWXGtIRgHNe+UWifmsp8IyFT82O7p9t/siovZDj49MRssS/3Lx5+qvVb'
+'ad9e9fKqbxe+XDgvn6++nbLY2Hm19drEdDttOAg97PnqHTBY20jJwHGW6OwEJjozWa4OXxkGIrjPb/aXB7ID+rni7+54TflD3Su6'
+'Vw2hLR305gMLR+jKrpDJNr17mUpTpd5Jybja+2Sv95hv4KWNizXbgzXbwykPzLf9Q2bOrDxiSXtOe01LeF8DjYHjL28J1M/LXyv5'
+'YcXtisW2rmAbsvCO0PbeoK0v1OagW/vpNQOz2qBlEFpNHn9uy7UtL7bd3H1j983OG51k/8XVD4RWPxDJyHpuz7U93sPey9dPBhxz'
+'upfHAqfnG1/r+uGx28cWd9qDO+30UaDVCB7tD+0coNsH6Sbn7J5QxtDbGllW7q8VMlOr/J4e2bKzFd51YWRot+KmhgVBY0HEsiqS'
+'W+yrvFl/oz5UspYubgq0fHdgfvXfjM71LOjpbFskr2xZI0spfFumTDHBVMXLaQroimi6uvfJvbPDbxoLf/NOg8x4SP5rCxznzZQH'
+'3v81OlbxmynW394zMikiW4RsdB3fSg8c/mZWQDsnp0taFrWbg9rNv4UEki2/RWcZ1d/wt8uqqMO9d8ecLRryO8/foDfvdkHKXo3y'
+'dn0ZWr6ySo2WrynL99bLXqtu1e01Kn6wsQwt/9a6HS1/WJSBNvywad3eAsVChRb9XliTta9S9rpRvzdX83qWBq15vUC/t0bzeoUC'
+'flfL922SvV6Df9fr95UpXt9UCv0T81Ro/Y+sKrTmR2UK+F2p37de8aN1clhuku8vVvyoJWt/qvLHFvj941T9/kLNj/Mo+F0gh9+F'
+'CvRbuvnCg/EMcDCwFQnNZ6W0AR5DnJqYZU+RpG+USsTyZxBWh0Sz/NlVCTN7VHEye5Lgtex+fLgXrVHj42jgOIBPi1BWrUt7cDUa'
+'QzBdPYfRGtD6bLTeqIrGZVPQFoNdLdFoQYvGW2JY9VIFSC+zXWQMAateuktny0BbmcYKtizRPqsSMuxlY7RWh5FaFY/U2rVoWSA4'
+'T5WMuzvoiIWwV1OKyNDLkETAi2xW3KZCLXxCdoOky8FhqsC3h45WyuHEfMh5tYg5b3XSmcps5aKZ8qVninlWKznLClvlSuZewVlW'
+'2apXcr1J56mx1YrmKRTOIxhXZ6uPP07wRSc7XoNtzYrOm/9qVq/gvjba1q7omSWbp8m27iO5q+ttG6LukFwCONB3f0OEfm/snHrz'
+'f1fgmxD+RaHeW63b8YB313FmNoFpV0w8KE5TFCRt1UtEj/svk7L5SuxdRCdv8XA1Jr+D/N9DpJeptfXcOff4BccYhrDfZdgCn7Z2'
+'jA+cIdPiGbBlLYyIMyv4cLf7fwKgr7BWPuB+j8W1J8/IuMQHuHjCHchWyR0ddV6s+pBEgs98AogQ0SUTAr8WlqmuT89wFh6EV4Bs'
+'/J2CpRjE7Ij/i205gW9JXxXM9qSIavBdCyEK/NSz0Hp1bzuZplHcEJVQIn3uGr4P4Ka4vyrC6/EkP/3sv4OHhaZ2T+AxfgHA/ozV'
+'7sJEB7DhL3nSP+YpWMutu8bdA07rwaEh90uwmRBko0vnHDS4A+6vU1wWwjOfx3cX7T/scQcohujxp9f/hrABkrRz7LFVAquRY8BZ'
+'5f4GDMsSDoPmck6WgNv9NdieK3j1DjndZx0u4sSS19D9suDsef5uyHnB6YEQPYgNHPC8gJg1kEvGjU8OiFMYuIwG1pl6UyKZIYzZ'
+'//imNPg340kvGQgjIO62sWQRBAaiSQGlfa19FLOYBl8rTCVMe8DxgGWtzJA6k3NPp1RlLOtlOvNV8xVzSJsz3SrglzYyRIJH6KMn'
+'6JP9TNe21LTZTdfyfLpgatVi6lG/I6C6NYJ+fHfD4uaONzZ3LBxemHy9O7T56PS+SGoanb46mFrmTw2mVk/ve0uTGsnadcUQ0eln'
+'tgd1ed7LIV1lJKuWrNl0NQ///nnl2muuOdOM4W7bDrr9yGKb3Zv++eO+83RVc7CiJVSwmc7fMtcaXLWN7jlFKzOADTDvbl6+98T1'
+'rd6GZZm8Ov9OfpnP4TfeGA/lb1jM3zFXRee1z7fSu47SO4/Rx07QPSfpU0NBINceQeNH5fmR/ArvVvSzKvet8jXeYu/O5ysDTjoH'
+'HWbZoNJtJ1kdadFZHT9HlyPg79u2ULzQ/nrFQg7dbAv3OILp/W9qB+4Ke+GNLzjoQ0deH144Tm85Fu4dCqYPh7UjdzXamewnPiaA'
+'8mvorQf4oZuZoW+iofyYxvltdJeNPtId7DpOHz5Bt/aEB0aD6UAFdVfAG1iKHMTW+cHbu+eb6aYDwAmuPYU3FAXAY159WzN3mW7Y'
+'C1x82uOxNIDr5x/BHuXJ4NFTtP00vbM3PHw2aHaFlePCq6dz19LtdtHINjTSFUwfD2vP3eVjEGvnD4jOug2fdVSOS1YdvRU3HjGf'
+'Dit7o5NY5FKZ6kflcVwk5OokdJEghiHtIon7VVAJXSRFnFmoqFnkSRwpeaJifYiWCAmsC5PxDCpYVwv9UjEOglpUZq8Z1kiXLA1r'
+'+OL4Ka/dNTjOJIRXeITZ5y3Ws44zTg8G+aCKgk0HZ4BEsoO+4sBlYaJhhXVs1DNhdQw7Rl311iNsavpFZCW5AJZkk9JxwrlrfGIE'
+'CUu9c8zjRJudgx4Q4wMjDtews969B13K1Eb7ofbWIyKrxwoNyWJpjtcw9hGxiYjGLeTVTGwNPlgKjCpfwjVU8YrqrRw3HotOMrmE'
+'X8NR/4CwGpVUT/kTMQYQXj8/+YWzAqJaZ4hPM+YGR2UbkIN+hWnKIbDzXmILyTpv6SR14T1OIfJQJOCHt5REx4nVWxSVAHyaePEf'
+'QCu9iHPp72kTIICb54bmjoeVu0Gu8OqI2dixcGFhNKzsBv20/7H9nzjAKaq3NNplSgPYkHnRmB805kO0uOqaMZK2JpAaaHm5IGAG'
+'fldcByVP3U29q1KmmJZVMq3uvXumaJjp/V+CTXO72dqWJ3slT99WqXilQo6W0nJnNfUHlju8RDiEv3gxlykSmDxHqRQ/Wgm3T0wy'
+'WiWWMPzexpXsLSWHBPJL+poVMVIyPYmUzLwvKZmVsLhUwVYZQcqXik0SFJGRxBSJsoWdo4kLP8UUI3tY/2mqM47EIkYg9HVmQi0V'
+'tdZzWFh12js6aq1jxBPaam2UEGT5rKWeUIxNJhZjHQKWM2leEZ6Q9D4ZDFMkBQxvYv9HWPwnjoJMSvLkKWNkjFzBLN4AGXNPliTh'
+'V0rCIPExc3hm8mr358sXc2veyK3xt/qdt/Ys5q4P5q5fpjDonHa188lOb6PXfn1TyLh60VgVNFaFjTXLarCV8MwD9NAY7QTDKI6A'
+'UggEFEHw6bq9yGTc93rdAlCKHZd3Qs187UEFuuqUQwpGQBlicPB7lhiZ5YEA0O36ih1rZa9arO2U7NW1+h3bFa9uk6Pla5S+3ax4'
+'zSRHyz9ZTx+h9RRXLgi+ew357qfq43zy3Ce9Jv4n/UziT3oCf9KM457kOxTZFtyM3xcYGgQYiGIHZvlzWWpjggrlKqW/SUrBLP4Z'
+'vskvfpBvktu4Y35oHm08+IE/qgP4o+rEH9VB9qNSx3xB7nxlVP4TR/Hw4kdeHRcVfvmQOVB2JRcayJUlZ6ZlCLuaBFlGbKZQE3B+'
+'J6uA09n0zXKXGqrs9nyVhFaYFHgdF0YxurQHO9F63EzIZhKkwGsPtqH1lqjxqWj9BrQeJ7zb0vH6GpzZIk5zLxZlT0kGLth9JJPr'
+'M9FxKFsWDtmsQiP5tHcIm+Q2qXCausquTgIs5/H7NlG2fPRXgQRYXSiC7otsVtG4fOE4/m048BLJ2Un8HLtVNrWtWAnSSW0rwZ37'
+'1FWlk2/AdDj5wmEdGh8bG79YN3mOuFvjQ7wHR4QQeGyeWtI/45zTXQcOHLFA9JVSpciMqGpAgzFeW4VzPRzW/smJiXEXuGVsDbDV'
+'6RgY0ZOCYzT0wuggKYWHpAnPCBpkdePmxP1OdIbYU6wQdf8gqb8VyBH0TI5N1E9tidtYWqLDDZf7zeR7M0zxGJ5lSBobhHQbotQR'
+'3ouKn0AymcMCm9XVe0YBmSRXxkzeLZ4cV8Dx0364bs98XRhJA18lVbyFEXchzm4Q4+wYXmc6/HDwejTEbwHZnooWk/DC/nT6i4y2'
+'cY+CcMcNe1TsfY1KC3d/EoYA/orTs91zSarFePuOB1h5szAqWxvw1iqdoAVLVLUYn28dljP51h6dEDMlpd+ZTEEofnFwVSh8JG4r'
+'uuBfgtJ6XJ7UWT1MHzlF23rDyj7JCjJx8onvQKAqkEdvOUOXjCF9NCVvZ1NQdkIKyl1jme//7+5t4OK4rnzBqv7+/qC7ab5pkAQ0'
+'4kMIJCQZSwYJAZIAiRYSkmyjFrQQEjRSAZIl2zHOZMYQOwEcZ4Rsv1VrNzPGM54JL5M3g99kPcTxxNhxMtVqlG4TxqPN+GV33pvd'
+'RYTEfs7O5N1z66OrmupuJHt+ebOxcqmuunXrVtWte8655/z/pzdwCh2pwCwd+kPrjakuWRNT7YqNqRbsaAoZN03nTdd/u+i7l8PV'
+'jberG+et89veSwtXtwWr2yK2PAi3zhvdF9HoJxwTl6YyJp+eGAgcm943vX0mhTZXBTVVo3J21Q8pxRPtSCXGy660rXi2Zb5i/uh7'
+'1fNuNsGJoRtVoW0bZh6bq5g7+v3qOTddiROVGE79WinX6u6lE6aUVRcmiMcU48cDmwJVU+dnTs6fpRX224r2BOlA/nxd6UDAaylI'
+'R6GQCKiUEL0SNBYZIkNaL80+iYWoDAlWJFpBsLaW5wj5lmQepSDUUi5oT0L97EDGKJeIFrWnwWGT+D9BGCdvBnfEMBrFDXnMkDRX'
+'IeRRkfT+tIL8fwpBLIMuJuQRtVWraGll/kZDHt36lmED74BkJ8styWbihLF8lFrBz2Tf+GNuAs6PPwEzfiYGWKKBGU6nYH1wbj0F'
+'fYkfgAcxdZReIY6fQz/dSsFkVCwOjFNyEw+jFyvkbOFAOtbg+4xeHM2ZpLe9uvVm9Y3qm7tv7J4uCmdWBjMrRdFSM+kzevoh8RSy'
+'gqeQZYVC+wi5ZHVMnAsoFsDfsmSxhS15QUteoHBWP9c09xDdcpHefgnzATXJaEsemnusB2SfyImUAqAhypgqvKMo/USPft6xbvrN'
+'x0xkFWqT166PTxu+65m1/sWxmcbZWrpgd9iwJ2jYA+FaqNpng9vBAk0x1GUT38/JqDPIv79Dg7bfNujqMtRvp8phOwOX2bq9dvnb'
+'hRv2muU/MCvRtrTWHVH/e9G6AVgo0NYk1skk7UtFHAwBZDCKZgWyJaMf64GWFDFAURPTw9hgKjZ0SIUTpyZYQ5PSfj3q2J42kN7P'
+'kt55evI796uStCGRNSCqPQsyjSs8GmG7PG5BnaR9icze7aq1gVfePTGZP6Ta2pCorQc4l3/qu3rEKWLR038oaYtST47PPe7RYgGj'
+'O8VjCk4V8WcWrRMfohbgQ7RI3BXzLZRIWmdaj15QpywhPkQnuLstkq3xTxbZomgWH0bnXvye39huRL+PAGz7/p9Px1v8/ZiTnF0p'
+'cfav+bMt7bq2bRJv1Nxu8RgwOsPDWHrNnSxKI1a8V0eBzB6jQHWwCuaHnVLzQ7vVY8L8M2bum0Dblkqlx+pJkVIkcoTjqEb6vcVk'
+'NqmO/Zrvu4d2bn7CSYLX1c+Eqs1UUrzHEK/87IpRflKSzrg2wTyTIhj/ljXKT0ptSsvrzF8R3mNXonXCvPt8BxjvsSs53iP+0+gh'
+'PsfTSL2fp9FDxD4Nt5P1hmDwxzZeKWSVvXWHpTXJOKzyVh7LAXe7qGUgHt19LMoDAzwwrANrjCpOYzw9nIaVxaL9wNZ2EpKNgiWP'
+'I7W41LVY2wRlkclwijqK6vGwDq6tr6BNI25L2ACol+7c+FFGcbVNSPtAHYICVncZ9EcGr3dCBBV1ITki5ABGbVC+voveoXMMPiRG'
+'jcUIEJsgaEns0KW2w8NtgZ8AGVs09A52Dg6fOTvQh4xnygDNYCwIUIRSQIFLeaCAqZ8ClBjlECvECQHOcjlb5IN6DIjrB1g25haH'
+'9YaX6q43TDZcb5lsCVQETt56OGyvCNorBAo1nX9iQXMSGD1VhDWFTtkUtBSELQ8j+/jA66VoY3YrTk3z3DPPPhMCEtC8oDovUBBW'
+'u2+r3asqwua4XjhZeL18sjyQFzhwqzSUsmVUvYT2Vk9WYwiH5o0N094Z7et9oeKHQraaUc3HBtN4w1jDePNY81RhyJD/CUEa95NL'
+'lpTr6kk15F0NqEOWojfqvt3wesO3W19vnW0MldQHLfXLSkLr+ERDGNKWUtOu90z2XO+b7PvWQzPu2f2zO+Yq3vF8YP+79PfTf5QZ'
+'qm+n9x2DYK0tp0Kpj442LMtsxvQlR9b1zhc7A8enu75bHa5sCFY2LDga5+uWyrZ8u+dPemZ6flq2O5hWPKUItP9sU/FU/dLGAgw+'
+'OXTr0Iw9tPFhtKeg6LWeWz2vDdwamPGFCuqnGiJZOTcbbzQG2mcaphpDWTW/VBMFm+/JifI9yKJIbSJXDUQqMikCVQuOounaJbsz'
+'bN8UtG+KpOUGrJH8IiYJwMH52vne9w7N76ZPnKRdpyIbSpfVhKPgHqFwpEIz7uUUuTV9yZ56venFpqmeBXsBelNG27JKoaxZMlon'
+'8iYOTJYG7AvGguk8Hscy1RO4NLN/tmL25JsPz5bPZ9PHO+gTZ4LHu+hj3XS3j956lh58moaqXwIQSyFtLPikHLp8x9H42Seo2+47'
+'jiLAq9izkQVkbCSxJeUKWlwBJ11S8z3PnPWvj802ztXSxfvDloagpQFMIFQPICtpeegca3rEnhYxpCwr0SagVgT3cMde8OmS04Vr'
+'fWhPQ2da0/8FXdVUeMdY8JuPmex368TIfDYIUYnvphcc2ky8u6d2xyGt/L1qO/rxvj7vUIb8/RINbG9Lbd5E/MhobtlK/ChrY0ue'
+'/ANCg7Y/0OoOOdUf2NSozgcZukNF6g82ymG7kGzeRnxQhLc365rz5R9s29CcLf9xmhLt/3G2Eu35cb4ctjfpmrfKf1xBQrmNbMmR'
+'/7g6tcWk+IkRtn9i0rVkqn+SJoPtDBK2M+WwnadrKVf/ZLMc9eEn5bjcqmt1y39Ss6F1o/zvNirRtggFo+UMwox/PygY53rcMCIT'
+'LoqKAddHrZB5W9oNI2JmSswEkygxbLqgR5qOMzFIHQ4dI43U0UsidTISQ8y583jjT80hODxG3h1k8mtanWi/WfBMGG4kwOCoRRgc'
+'ayvpSfFrPDZU386rk+DOSRXUZFAwehYF40RH0yrVfm1SZ1e6JwM7u8R9VGGVPBM7i7StnTE9ZY5msUcPC3oB2JRkbyvbk4Pay5VA'
+'eKhjsCnJWnJ58kQtuaRbStoOcDAJ2xGNJUG9jZ5N8esJvjPVOriP1nO9Io/7C7lesWdzgnbW/5xKPKXreXNfzPfaoRV/re4yRqXG'
+'YfGgpIILi6OjBu7qswPD/u6yKHTjVzYuNl4cPEj9Nx4u8EgsKptxi+EwgRiOxbhhP7F+pahXKiMW/YFjkkQYEMqsELmifGIMx94B'
+'/xA10MfwQ/4bojdisBhUCnQIsBfDD+EaD3zdKHZjeBbWPnXwPKSeNh+1ASvjcYO3mGcnJPHnbCXBoWjcqcjA+hOusW9zMV3figkF'
+'EUeNsi0xCTDfYjr/coCLoo3t/4PHm+HO47P5AJdpPvf2TPy+cxmrvyPIHJ3gFigbvNN53o9ph5/vilAsOJM4RrG8h/b/ikHMvPam'
+'a2+fz0sxB96PEl5/43nXYWQmHvZ2XfD2+AapH0XRMi99xdXmO0v5Bs8xI5f6oYyP9Xnxr13gv0dDu78fvOtFR30Uunlvn5v6cbQF'
+'ocMXQ3U+gJwH1vh2ppSLNcaxGgN44XEtHDVnPEgL42x1wPNyKlgHrCQ1p0POFsfBvHtV9nnMOwxNERhyuxc0e8CNqtbQ2oygOnPq'
+'UkjtWrKmhq2bb1s3h6yloyoBVqF89irwINk6FjQnWITLafrMuQXNpfuEt6g1o7lBdfrUiZC6IJK6lYWxjGVOkSFtuhjLsqxag1KJ'
+'BzpBux7eRy5rldp6Mg7yRHxljX6ZICyH5OBOPiQfk4t6wRxswwfb0MGPtDYhaGUHjw7Z2bzQfipoe/SO5jERaKV3npzf+J567ipd'
+'c2ThxOmgzbugOSOEmOTOOGets1VvOme1dHndB4VBTRve70IGau1s95sNszvpLfUfHA9q2sUAE1wrf6Zx9sjs0JvHZ5vorfs/6Alq'
+'jrHAleP8/kpm/1p4StXcuflL9JH2967M99L7OhZO9wTN5xYUvQIsSfFsA3+Lu/Atmh9dUDwmqLF5ducHDUya848TEKbyhshsPEME'
+'DA15QhNCuS5DRJnQEFFF4xgbyO4qUCl5BfMk/GLXY5nMCkdghTYJh5YucYy3iORVwpMVBa1DRFk0PsujEqkuDoGpoe6gRKZG9A5q'
+'8B1oBPFhleu4g8QR3siEkUoY1EG2y6JJjCR6oRc8xy+iF4b77AVE72dHvUhMNN2auLYvomem++tZAwmJq1CPzKLoPKTwJuUHY89Z'
+'4/X8EEfkbhDcLRMjaPWkeGw75X5N1G/VViDVssB3VSzxjdlPlSTyOrVVSPntGGIGrq/l8nZNuyZJO5XJ2/Gk7lT4te2aJO+M53xq'
+'257oq5Tyr3icvHmtizPnpLVr23ZJ+K9uVclFSyIPJ/aBJ1kSiUZcQ96VvfFGVvwxl0ec2i3wTmRibq5a/i7SsQczo10PNL3RuQZ7'
+'HoB36wjzV+B5yGQ9D7wdRBWC1sIbPVSRQmSlnGStlH8LrRypnTgUb0yI3PhiVedouPd6lXkm8pzGty2VnXo/5fNxSRbZCJs3cdQO'
+'hzUD3NmXXSIaf0ylj3r1V6Jeoh/X16Qze/HrsVA3UeuxgelvMvT+YgZdtnffZMj0o/S52AD9G2yPQvE1ePtzsPUOyfqiqL+Fohww'
+'Oq1JMTpciigOo7OnBA5SUNs7hENRhRH9w+BlZ00kXA2a7PR2AWOY66wXWZ4MSwJE4VIwX7vz4+vzibX4qLaPde6dYs0ee4AABkTR'
+'8PMKbD0hdkZhEjHseIJPkaqEn5ATjXmCGJmDvUeFHPZ8Le79dVkcSyECMHg1uzJB7SETk4j9q4wtJsFo6HwQo+ETHWFI/UhvmLBy'
+'WPSQtThisIwfGDvwwqElR0bYUX7bUR5yVIzujxhSYPdLl+mcyrmdC0dPBZ2PLhgeWzJgK6ObPtu3YBhGlX4BzU3sCVo3BK6GrFui'
+'rUWjpZgcl+hZGffJlgw5U1dmVAuGav5cMDHIkDUv3qkUPnVwzakL1sJpctr9uiFs3Ra0blt7esTiXJYR1m7IvGk0rWoIY260gf9T'
+'rZnIm6i/XvStgnB+5e38ypnaGd9/bAznPxzMf3hZZtQeJJecmVO1U703Dk1vmFUHnY+MNi6lusKpBbdTC5as9us5kzkB+7eo167c'
+'uhIurA4WVs+Ss8VvGkOF+2lLQ8SZi/6BswM8b62TrYHawPlbzSH71ntapdM02rBsIIyO8ZaxlgVD1lJqzvW+F/u+4Q+nlgZTS+my'
+'2lBq3WgDvAJUgc7sowcuhweuBQeuoefxNJP2boDEyeeMLTK48YNjB19oBgiWlkOEWJc0uQH1TOodzY6PNRlT1dP772gqISE0A/dA'
+'d2ew0vaHsN9s65x3zkOnNIUNB4KGAziO7SD52SAoSD/cvDftQBXxfpXuYLr8/d3Wg3b5j+xKtC0yCJScQfBr8ndsEERVxraoAcDv'
+'a4wBcuriKGbSMFA3kRwEGnNuPENB6CuJAwSN9cjYkqgfjvtQP5xx1Y/0BOqHFOzzNK9OKASwTupdWC55YJgj5vCACdutWc9kGoZ1'
+'Fo1g0mQmzN/K2OIDmDC//yDYq19weMhlmVJrXTI7wmbXbbMrYA1su5UWNhcHzcVL9ozrLS+CY7391o6QvQQ4D63XVZOqlzSMfY4b'
+'P06fPE2fOLOg6JJCb8X5Vm1rwY0wCL5vqVXv3Uz8YLNu7w75D6pJVEpb54Tid/wxJtOJVZ8zblT1RcWN5ghtcm7VQAHuB496p0LG'
+'fMbOBPeq8Wgk7UmNR+tBr4GfDrSxcVzHtVKRd1y7wmhVjw6drUe9M7CuPWM7tGZSwLa5UunXCTitcxKuXugF08FeTGYmEfcZtUA9'
+'Fo8VrItKmSBiMiWGfixxCzaPPXELrZ519MIh1YagRqrHKXkV2br7mcbYUfH7GY0QjSVLSxBt90s+vqwoJr7MkHScZpzi2afbDYL4'
+'ssw18WWGWkMP+1dg5WWx0zIo+5gECtxYhwZ6GKaR/t7BQaS4lzEpGbAZ8HUoxgk2kqz373/7299ec7QMuPoGegZdlK9rgOpG+vlV'
+'31AZ5qVi0V+8SwBr7ozX6Jr2NGC8Tp8+ret9wwiBU1GngGDln6fDYjJpWIgYoipY1cewKnA2UG4wSsG78CtnbMVmr9/b48MUv+BH'
+'ECAaUh8g7gwzB2spn7cbeKcGmcCzPclNDh4TgeTfOoQXRIQtKvElFnV93sGhTuZyUfQWtgmMseFijIxTytni5xhHQX5OT4IoUOzE'
+'rZqwfUvQvkXkX9i5oNkFgWIKBxd51DRZEpBP98yeu21smK+I2B3XD04e/EbzaH0kPfOm84Yz4AgMBoYCmaH00tEDnygJUyOJJKMl'
+'I2zODZpzw+a8oDkvkr5l9MBdS0Hg0nTGracDAzOn5jLm6+eP0rVt9CMe2tNBm06MysVujI/0DoGRgkmgOugjJ9hkYc7zC4YLguNb'
+'5sroI8fpwx30IycWvOeCzt47hvN3meNLllTaCavj++d20LsOgbFjeRTvLJp145072J3YkkC9N9q4dqvnnWy7DWy7C4bz2JUS2H5H'
+'s/WTTXC/d4wNv1ktuD/e388GYSHubbu5QUW8vWHT/m3yH2j2lqAfP9yma5Crf7hHjbbfVekaHpa/a9nQsEP+7g4l2hZFDPF6+SHy'
+'30vEkHffA6kCyjg6e7ZwUZ6rFRX+SRYebfG0YaTtXithobhoYoSg0niAXJbFAC+2QHtu3bono/PcJ+5WJfY8rkninipnCwV6WIND'
+'yXTfWjTIdy4omqXnBbXmhbbx42PHxx8fe5wxiMNGd9DoXtIYkHZ8dezRqcqQJjes2RTUbFrQFC5h/OLZO4pSxnMklwItPoEHZE7S'
+'ROWneM22TSU1DD0yj7xc4VEwCH48nDUS9QiPSoEGs0fdruDR/ev19UBYWWJfj9ajY7WGqMdHL+3x6VCKg1XyBB4JVidQR/OWSOmG'
+'4D0R+ELUAp3AuEYnUNeqe9i/Ap3A1EJ1wig5DbJHAXDfo24Z1QW7ukHmz+qRHC7inPfFxU3+wSFvHyzLHb46dG7Az/vyOfGOJTtV'
+'BvL2h5wgF4hfM7PIdpkQLbJdXacsFZDeEFIm4VfhLjQXufCCGMG51i50ytnCDN/GG/jbWJZp0LxsShv3f9X/atdN/w3/dPdM/ex2'
+'OrsOMhA9fiZo6hqVR2yp13dN7oJcQbRt46gmYtk1u2O2eK6eNh2IlU4CJ3vl3PH5Y/ON9N72hce6gzbfguZsVEB8unSfka4wOL5c'
+'u6dORrwt09XtlL9t2FBXJX+7Som242QtwnZgO9FGSEymEl+dX9YuDRCWqitvl/wy1yDtEjLW+BVREmKRFWpMvNgj9V0Cq4dINKmk'
+'stQIPLnKJEsr0aBFG+bhwOGp7fJdV9gEhvJTPPsG3gfWZzIvo0JgfSoFrCXrOVclPDdpbTVgizwaBZPBSC7KYJQsQFXh0eH/9Il9'
+'mdJoPcZO5T19xp0qnCt8o8QbM5ViZJeUN7M0iZD269p1otBWncfsUSogtNWCjmml0HseK/Zjg02dgqnn9eA1QxaqZG0cRAupU1Mr'
+'Vche49F3bVsTSg1Tu0kK8xZFi3kyPJms1NjB78sSSg0RX9tDEs/YgN5stoLoKJJCSXly2k2e3J1KGCV5wnct4RNW42eHvlKn35BL'
+'tAxGPbtqHMzsN3rSBLmMjAKZk45kKTrHo/Qba40tE8xfEdqrROy1FPng90j4XUuYu8L9dwH2LRfdAS+78q6NHPINDbIMLi5q2O+q'
+'bTnhGjzn6+tzdbGxYmCDDp3z9VJANg5+pMJBl89/uZca8ON8Ozqg2uQq96JjT/i6hiHsk2XrZM64MkBdgHDM7l5k9mJuk6KuK93u'
+'MgZiha1qnCkH0ga34IhMLkRUAN7nrsIl3/5DljaKj0eM8fExWTL/ivMgvhWb+bK4GEe+MY5YlvYbB2r+E4ju4Sochhn1AeKQv9/H'
+'lJxMis2vQeMxzZaVlR2lzhCs58+tXFTixxnVCCi4OeqHJMt30tu4+tvfXtMX+QdcA8NDF4eH3Exuy/8kZxFljHPvmhV1sf6JXghP'
+'7WaiSTFNCw4kBb2iFZ8sUiKGN/CPkQv8G+rtR28GXchVVLFjy6CbeQgWvh6DP8OxqhilFqOGYOIVQK65FYzm8NdQQGIi6k2S42Rx'
+'USl8wKNZxt01tvbjKut/yisnpTLOj3hZrMUP8XrONVBSdJRvaJjyd6GnsWg6im4L3VT9ExfR8OoWUCnEVYn+M9/77zI8MnYZpwjh'
+'G8N4P01Xf3fnkO+JoVi+bc0Vb+9QZ/9gD6MwqZg3t6j1oRfEkG3rGJIhXKeM4Gi2zWuBaowelS5niwzQo6qxQ3JZRZhTIX3Q+MDY'
+'wEhDxOQIm3KDptywKT9oykc7LM7rhklD2JIfkIXN7qDZHTJvHmn8+MGxbRPWiZ2TWQFnyFo0ffx7mlDpI0iRGjeMGTBb94KmHZ34'
+'C72N37lMELn7wXOmbcAZj8wp40+NPTXVQBfunC2aq5rbO1tG72yim75Eb3rmlwRhqZWNNC7LLMqtrHYYMdgjKamRzNyI1RGxO4WQ'
+'NTJQfMsYspTdM6rNulH5soVA+mLxZPHUUDBlQ6DrtfO3zgdTtoSt1UFrdci6c1T10Qb3ROqUcko1mTP9NFIZs103H7/x+PSlUPaW'
+'yfqZc6PaSFrexJN0fuXM3r9q+Y8tdOVeeu9j9OPd9GM+2needlwY1a0a+IDIkNEtSK9Op5bPOedT5zX0HhyraPYuKM4syxRKL4k1'
+'zeygJnvq/LRjeiOdUz7rDDefDjafjhRXzW1flhPanBXsI/x01UoYUsP6jUH9RlBSH4o4dn1Vx2qsWyPOwjfk07V/qgo8MX2JdlR8'
+'TYd11K1Ay8gsdbDXYrTa6fbpbnQvczr6RCetSQtpTkNtL8ksdLyjq8to2EO8m7mhsYZ4d09q4075vFMLpcvcWCWfr1LCdk1+U578'
+'PReJSpHPg7cr/1n+P40DkpZwQK6HhVb1uVhoVffDQpuYQU7K44Hal0v2Ll3ER5cWp2+icx/w+orPcX2F+Ppx3rlyzeJWZhLna/Y6'
+'/VwmEUuHimHZFTwPXruWyhcqij+NenByQduWyqkZ9VV41B5N1Pfg0Yo8LzlJzwYLIM7ZAu8E4TGIYlmNMS5jBbMq0UC21MThCo7W'
+'MCZmE275++haxnAQHTpc39Zc21LfwlGdY+i5t2uIIdtjWNQZbnZwewB9cA+Tn3FfnYsauFKma/Xjet6uc15gbT9LDfTj6kzMGQYn'
+'uIoK4yfZKHSXuWp1LKkgKJ1sPxga9y7UDbg8UjW9/qv9kMADEwD6fJhCns19IQiDKhP40t/iYrWubdxXf6j+aH2SlUYctWbknCOi'
+'NB+MRsSH+WFtkbsnBkg02EX1XhzCjwY7fC4K7pRlkS8rLm6J41GJ69uPWdh0if39W5KuBK0vEOBPpQMBVHK2aAJF5SL5QOTrv1Br'
+'InrDaPv4jldV4TT37TQ3sMe9XhROqwymVS7L5EbHkiX1uulF09SlgOPGEyFLUdhSGrSULljKIdejabx6rHp899juqbypAzdKw/qi'
+'oL5oyWq7nv5iOkMdt2B1f6w3Cqo13SgJ6wuD+sJotRM3ahasRQKu5Z2z+2d3Lijq14YVoA4vaRwT3intZN+CZsPHHIUeVhM+EuXr'
+'oHceWGg7EbSdvKM5dTcOOATgAHTGYbqt447C++nqZhYU7li02AH07fgNeqL27JAh/+Vu2pD/G3TL+NcN+MVSYpUVNiiIt2vSGxzE'
+'D1BZQLyr0DWkyN+1klA6dA0b5O/mk1AW6Boq5e9uJVEpvXy8VfY79mcoRWTzygcQ88rPJeaV90U2r1hXjJE8yUKYPHGMkcCsT0u6'
+'oC5Fx5QtAk/kxAFP5InAE8LFdE0cYTHCCwvt8EGI1vfUt7m4rB0D/hgBAVGn/PQvmNBhmRzn6NBxWFI0m7OUsCXA/MqLF9dmmDtd'
+'XjTLt9QfQ9dis3gwzXb3Dl6A2V+Hql+F+NerbGIwmHNRTS+SN2zykBKeRhYLpSJw1aO/A5TrWi9c1l0CJtvQAOXFlfHKxzAIvC4G'
+'DtrHngYxtjhlcTk/nbNZS9y4T7oYSYfuuBDkhiiRxs//4EWeWJVLiCwQU9eOPyCT/9rcJDGU/uKo9OEza2RWbFx2TMoP9PuPuNWP'
+'55hobCYvyTSTLlkSrNsSB0O4jui1xIJMvQ4M4aA6KsMYEZYmZ4t+EGH/BfssIJFsygNFsz0Auz8XyhbReCNa86iWB6BpY8SOWM5I'
+'Y8tYYfIlZIvXyhpk6KkpD8s+XU1fG++WwsiNfVriHa1uX6r8HQeJShF1Py8TqARuDtECe5QFVSm5ZC5iEI3jNkkkHUh0joQTUkoO'
+'+GVRVlSRDDMnkWHWdTg+EsaMCmVYdyGRfHZP9tRiiBgle6joSKmSrbeHwuDAz907ZQzHCDa80F81/N31vS/oKhqpq3i0pVw4pNQz'
+'0XWkrFdySklNj56TjUK4Uocv5s6kr21YM2KkahnFtVptceqZOryitytPYhYnedocl8gaV6IFE+1bdr3EaEtRg7qjMOreSvqurO1q'
+'yD6M+VFslUqP3ePAKQCSv+VU4Vt2O1uGo8lEm/yXvX294Ee4ODyUV1zsOtzn8w4iKw+Q7LAqi0Tz8MUBvwvWgMuuFYnZ3C9Svf2+'
+'TjjEmXSwjSEzjjWXgEPoCtf2sm1UxLbRSfm6ff0XwZyMbc5V27JPyBQ//F8FzgtRLoznAF8EwvTP7/7xayyzAAcyeg6v64sgYN+M'
+'ujLa0NV9/byfgROu2IkhBimxrTB7XgWEFqYvxlCpZ/Fln41tHS6OAVsM1cEbWIq/xTEnJ0vXsQiGejd6SMP+oUVNv/cJ0DwGh88T'
+'MSQf0Y7NSF8Nt8kwK782gp/RW+tGeGHI3bXDTS1IGz3qamo52hrv3RXBnhLufZW4KPxkMbbK7TpWe6i93uMq2lMCqKs9bgayVSBc'
+'KYg/rK5VSNdLMHSuVbF6nrBV0POij1QA+OLOWpQNXcA+ouGdWH37+hh28KCD/DCZxRniviOhkOVhONzkK67Tw8fBfeQ6enCNzncc'
+'4lOGStHLwnA+cL9djwsEnMbDAzxfrjpvn9ff5QP6wj1s2zoGexcDnWMG1OG2puZ617Gmw66TrS31/OUYbfKPvhXl48Z8KFKDiR2X'
+'Ag9hm++Kl+qOYfZ2WxgXVNS/hJ1RZt5LFdctFYNTw3rpE0yqAPAXLerwC8YTFOO+jCqg/4IdSH7fFfgeuql6ULz/QjptAGWXs8VX'
+'QSMlsPcnok8ZrxmvWeuAiVjTrmdNZoWtG4LWDSHrppEDazxDCVxAD8/pZp+G6DSdZbx8rDykyxzZ+wu9KaIxwErFCwbB9bYtaLZD'
+'dGpUXW2OaG20JpvTVzUmIDEMq9OC6rS1DYBz6KACnEOHFJhEQzdagypO7Q3obrSG1JvjnIHdSYdw9gJzykRN0OwKVATNG0ca2VuI'
+'aE6iXrx67mbfy32v+MM524I52+jtTaGcA7TmIN8zy8S1yT0hdT6o7KYxE+3cM1c8l72gaV1WQVJavOvA/Mn55juak3e5Os0QedoK'
+'IUVrV4Duag2jR8fSx3MmvCN1EbV2tPb3Li+luALOUErpqJq9hYjBFjE1zqfMK9CtNJPdgC3zyfrgT7esH9IE9ssaSfTH2ETedeYt'
+'awmtYwWp/bpVE6E1cM/91B3No2t5Ikycat6hvM8IJIV0BJJozXvdSQy2SRkBSVMYCIW8hJIO/iJzkugkaSVdHhOdZEsYnaQWKenK'
+'JApqsrsSKekewK0o/FqP0q9rJz0qmLK8/4GIEzHlUbfL7qPn+nb9F9pzsWqtZwj5UP91aFvPImIMaNvIbpsqmbsy80R0eoZHwa9t'
+'LYsC4KLpG/yGdoMoksjgsbIkeQq/UZC9SMG11G4s1Qm41bWtsnaZX3v/49JvShaJxRsAuRLvhWcd9pvjvDlbR23HcwwlYMf/0m6u'
+'UoveokREl9+C3teGJLDFz/c+He0WTEwIkVVOLlOVCbMx4CxUJpyFSu/JhJgopPRn4/o5OH438Vm57WYTUWnyW5PxZPDPP6U9pc0t'
+'sSDJ+7YwgaAFx2rx0Uye/J1yQY0Nno1sjTJhDRGzePSZSHBsnOLjydqtnsz2FM8mnMsKIoSr1i5qCvLqFbQM719jHRylnmjaBwbI'
+'fYYXUdUQwzPAt3fYexUiplzNvqFzA93rZqS+/6gmJoIInoFbRl0DNecZKOrlLNkd2x1GKfs36wSoVizP2fUvY08fuuAuF2UAVaoJ'
+'VB4jqNcq1z7v1UEd089HYPcQz5bwNZFGzzw+pE9fGvYNDiFdXqDFX+ocunoRKfYX0TXwrn78kEtc3n5Qo0tcQ9QTeD+zhFri6qJ8'
+'3iFpvV/wr5BNSlaIzYFWULohEdfPX/19CQ4L7v22MR10YQPsz6VZNBg9/A9e4is37UN6M7VbzvsbX/wLdqDscuGnCJr0jKsW3w7a'
+'BXMTKNjLN197ixmhoHd345AwTPjHMXwwSaL/DJdjUaYO5jX+CfPn93F42/Ox9HYik0uU2lmgnG9jvKMv4QcisAZinobwhpmbxbcA'
+'8WuT32KMVOYRvAGPQMc+5NquLt/FIeobPKJNxw7fNt95X9cQ9U0ZF3WWKdDnowFnUZU/ro5fAVUKyLXafpWMU/mlVqFf4+nscDg9'
+'DmCDxWu3jQkle10OgWGU7ywadVSmnItvjBoIm+C0LDiQAVUNeOQODvf3e6mrGIaNTQjmY/hTqIZJLXLkUR56iC3DS9wJ+c9vy9ji'
+'h2Bc/IQxLtbEkjHWxtSVm0/deCqcWxHMrQjnVgZzKwX2wNkFTQ9EecU3LvbMueeyFhQtooVyvUFa0z+MNf0jWNM3paAuGE2oKZtj'
+'5NBdtZm2FYbUhbz2znhmNfWAQWsdaw0ZskfJj8wWIU3F+KGxQ1NO1PCGA5jL4aAMVY6k2Cb2TRaOqiPpwG9R8Lo28ORM0WzF7LE3'
+'d85unjuOdP5RQ0Rvm7gc0mdHHKkTVyZPju3/OCVn6koopXB070dFmye6ptwv+mesow1LjrQp61TtVM+NA9POYNaWkKNibP9dq3NU'
+'dddoH3907NGwMTdozA0Z80b2L5lSx/u+2ve8P2zaFDRtogt2hky7RhruMk9qWUZqt97VWqYaApdvnZhRzalpTeOqWoFsFx1hsoeN'
+'2UFjNjzXWCvkY4X6uUPPHopozKgJ1OPsDVONgb0RvXO0LKJzTpFTBTe0E08iA2NDWiQtZ+IJtOWKbvWRy3qVtp9cNhH2nGUbobTe'
+'I3TomhmkPj2SnjulQZXyMiIZeVPpgQ3rbdQSsThHry6b1doMYBU0rdolg+iWNKbRp6ZPzqpmnqA3P/KBOqg5HLNLFdS0svabXGnk'
+'Y91eTQvsnM0AOKIm7bbmBAfxMH6oMUDIm5Hxa7xPZhzIIt7P0h1wy98vIlEp8mvwMP4PCDCetgigUtEVSojRSQyRyhenMJYIpY9C'
+'LwBOFU0F7JEjBUcv8smahMcERGnJQMw4rSqTua2HcGtbmCjfP/gTkLD7Byh2/UOwJNjsGxz09viov+An0c14dh2HM0RTNluTd/r9'
+'IZ7vn6f+EoKJH2cwTP8rOAqpAW93l3dwKFacvMoxpX5b3AUQgyD5/ujuH99yceuHr/AUUbAotIvLwDbLsINq5NysGtcH+JqIleh1'
+'GeMNxDOiDM+IzASolrNFOnq0gxewvy/iyv9K60uNQUX2kpSPDVNFVrHUj5pz+GcNfej0wrmBoOYiHqWrGkGGQToH/G+HZMcYi/+C'
+'jFbYVwhC2SdjDHlSCkeaT96fIR8dmxgag85GxjQ/SiVHo0I4GrfwBif2qunWd1U01uSFeORJRU+gowp8lIz2JHpV/EWZo2N3vdcU'
+'JgVyK1uo78LI/U+w4GY/y4zwTnC1d3ad8w4h8bqYwu3tZwYw2ufWCPQBPIzwgPLBPhyeDrHfiw7v4IXOM9xo7mRSzg4ipRmL8Dx5'
+'zEjSytkiH0aSnxlJahOzAhZWZwbVma8+wcitJW1aWJsV1Ga92jGtmtHShbtC2odG6iJ5Ra9l3cp6LfdW7kgdrc4OKnIiuQWMwIUd'
+'mUFFlmBsKtKnCm+W3Ci5WX6j/I6iOMFg+orsdzeYPPJhtH1xg/QL5tcBMuMNASaSVGp4eZQXt7YeQWeZErSbhtuVqCHZogq1WNQu'
+'SczPt+jELVrW2aL64tZoatDuClHsrCPx+otfIagrFaGriOJXhWs2HXkeLXxcHRUeHftxZqwDN6hHn6shyeeaLfhccx7gczWyn+tf'
+'AX+brKWFGoNf7VAcg8IFsuSxqBF6bmBooPxYb7dvoHzfQNcwNhk4ozTAOwPu0/jetWjs93X3ejshhAhmCB3zE2xEBnGkhRRKlvhz'
+'BO7wFlGvBcbE32FKDDnbDnVEwc4qbmV05mDOPqpgVf3YrJ34bCg2w1zyyweZSzI2BhVOpDirTc89/dzTkZxNN/tv9E/XBXPKwznV'
+'wZzqWedkRkRrGc8ez2YPhnMqgzmVM8fx/rA2Hf1DR8I5ZcGcsnDO9mDO9lndRMZH+hSRQl0nQ90z7pWNMgiEgqCmIHBpobhpQXMA'
+'/BEZeSPPoI5EnHkjTyFpGLFnAkdb2O4OUCN1I1efbX6gCW3oC5CO0nBa0ae67qVrPymoK5V7hYxqdKLl7oT6nGBSlXnkgklVJt33'
+'dhkrb2XRdmM+YAEhclvqA8nb4Wb+8zwKbvbP/zlGpwRsm7sNsR9ejH8Of196ueiLjH5kcuYjwwY0ltFy5tNiPix8GhSPwIf1e4k+'
+'LM7Hxg12Ov9SyEDFDPPGBU1Tgo+Q8cahgX752QP3M9B5k+Q72CRJxt0gMjwkQilOqUWGh0ZkeKhFhocujuHByzZJUhAJw6OAXaQ5'
+'4RsscdVh3UnkMP4mFyzwPPU93vYwsmOrZYA9hfrPIBH2MKtIUwKyWoGRMZ6weYhF2CMyHzRJlmyiNAjNihgd7wg3oR+C4XMCD5/4'
+'NkL13DMLj/uCQEJgGn1m2v/O/iDrhYyxDzrpvstoLt0vO8TZBs0StoGaGxTb5f//mP3K485kiYgEEjnDbETj70FcHzj/HiIZ6Hmz'
+'Pl68GcyqXH+wklovHW/Ftd6uTHT04lF0XCqJsWINbZ4SQ5+UpYx7UyFUxJrPEMKsXrDnAszoUqQDHfVRd5ZHVSaI3W7+fSa9a4zq'
+'meyNqj+3PIsS4+UmGodbos48VUeBR4OllkqQYFkstQSR6FJwrcRjXhRDhiamJwXxIrNYbv0NUFvjoJgZvBbxNW49+yazCPEG++OP'
+'pwWLH1Ffxn1KuyqCYwE/BcLoUTkWWuA9oAIYKw2j8S+lMe4xPRZ1bN2uGon7xKDuFm+/z1XqOjc0dHFwV3l5X6//QlnXQD+A3O/n'
+'/v4apHDKemS4Uc6uxC/qBi/29Q4xfGwWONQP1YtIbjEnKugNck7QqwWCHq4J/Dp+n+BBYum/JsAbXxSKozCFV5P3oQGAunsaq7ve'
+'WHX34ILmEJxhsgih10FLfsiyMWwpD1rKf2qpGFVE9KaJ7uf3fGiwRxzp109OngzIA0dCjsIxHTrG7PnGo4Gq13bd2vW/1Yx2R8y2'
+'8WfGnpm6HDYXBM0FEVt2QBG0bRzd9w9682jV9X0T+yIGGzAXB/a94wxmNv3UcOCelbBu/XUKYbCJuv2oHLr9mFy62wL1JUCFtMVI'
+'c7FnxirnWVPHbz5649GbnTc63zh3R1G9lnMqmjZRHqO1yKWmEMEkII+iLHHMiFIoZqIaCj8Ry4TMTpiZSuZXSAOS1k6/3pR42Ss8'
+'SgFasz9Oe6o17W2K2546ThsaAa8HcMVEr7o1zhm6NVfNArHm0eHAZ2S9K7AokeyFAfJyV8oEaFzpesZoDY9JUkREYzhUAo3QJKWT'
+'eswey07SrxaQwknfmbWcHweCzOoVrEgea1cnTl3XrvWksLEJNrTNp2OsVHhSIeS4Usbt9TiF8KbmSlZEJmkfmEoFqfGconSAGZ7M'
+'6BoMbj+qMfNjuEMlzjzjzmoR+P1F87tQrf3W3ddGGQct42x9GU+4r4hSJ8SKHiaOd0aQf0zAZpKNtejJZ1k8D3+pw5Tvcq/vCqoB'
+'IaMPnljuMKTLq4/6G0SL/Kzzwdct8COIDUcOIsQ5kT3QHJPx7A+/B+01wyqNqwivmmAvhdu12bXXi4Nnk7YG8uef5jnALuvfAAN2'
+'l274BXCgi6Tp3oG+AYrL8gbS9o1oJgwsbEWhz9ET+ZDTr3GKwjdFL6IEv1c2UBq713HmtdjQkLO8ivAfOOnGyDWgHcMKAvUpiLH/'
+'nTecmMSKL48w7fHvlnpLJnCL74UA3D7qb2SYMjUqUzEDnEbGSdx0kV9lUevzD/f7KO+QT8pa4lK1Yf/16yS/vKXAXmtmZDEsKTxd'
+'3CLZy3ApSmVsw/IdCj+I52cYnlVOPE0dD5wJad0jdR/pjZjYjXcVt8nOgmBuk50DJ8t52UXsP76E/cfGErqslzacH6mPqLXPXX72'
+'Mm3KD6s3BNUbIhojuJxpByQgi2j146ljqRPmsNYV1LrYYxPPBKjXLt+6PN0XKnyILqiha3pox7k7ml6uumo8Zywn4kyfKpi8FtgY'
+'qKSdhaMG7uQvBfoCj9OOqgXNtohCC95Z1LsUL3ROeUYW0ZnG3WPuifqQLmNkL4/nYvOtLVnSp/JvFtwoCKRP14UykAKxZUwxSkbR'
+'xEemLt84MXUwQE3nTTe8XjydNXOEzqiez6Tbj9FHj9MNHfRpL32mN3j6fNB24aeavntywlohTKK2ceaQwNe6+53UoKaRN0+toqRk'
+'kosT7xOsHUpK4Xy5qTZ2obkcL1MICZxFSBCFpDBBIh4JE1k7iURDAVYYZFKBfqe0UWHDOA7QXyX7l8EIiXKbNhdxdtJGwq1pYb60'
+'6IcnVsqpW5iziflmJJYQ3Apm7ONGMC8iHuUKdpTj8b3o7Dwz3NvXLfAr9XupC8MXqdOo3iiM+VPMopTJMn527OzEiRDEYWwKbB1p'
+'+EifghTCpZhh8jOjXTgo8qb233BPW6e3v54+mzfb8GZx0Fb/U81+9O5Njrt660gz8z5lUri+txXrUdt4FUAmsC6dIu+4eh2BvlpJ'
+'NJ4+CRrPKGXFixQbc6LVgWPKQVk5MShDowj1caCdoUk5LGvWMuPAr8IMutaEAZe26HprNPuER8GoK0mfglJIgC9QA1UCykBdu8pG'
+'NJCN5RDemwPWv5TipF6jEj5CCEkUs0TvRGJlouM7TNK7dhmDYWtXe7SwgNf6U8F56cnPi/L1tr4Zp69r1ddniHj3pRcECkvXMMSb'
+'WzxGv7Hd4DHhUOQ00f1nSt4HVp87wh4zvu+T6FyLxLnZ6zi3RlA/dx31NyYeKR3fkVaWkZLOjhL8tuQuSH2QgvN+a07xayNS5I9o'
+'FrVFv5QGsnkrM+YF33uhpA+fEIXWRnstEcjrsWOUnwMHCadWKjt0konxnJ40ZqF4UOZC//crz0LwrUsQfKvBX7OWvTNtLtEyICCq'
+'cSUM001vGd59/+p1TJa0a+ks2o8D72HgFvwYxLqOW8bE0WKolYOLfuEvAGyGQwOua1rmlLKyMqweU61Q/D1ICVBvGQcg9hJiv2M7'
+'dosyOzBl3jGeIQ+EUs/LN+B/r+9honpwmGn0lroG+i8CwB9iKZEWOLTLdfqa8bTrKdd+nOhrF8faxwdnulMFOmB00TsmFvJLJBcL'
+'CRKKAu8P1QPLLeaYuIpFHWAvOy+Cz5bdvgyeW0qv4KD7dTjkEBrcLBPS7LlNAiUSy9BoJCTkS1jUevv6OpmHjzVIBWp+aFHFpDBD'
+'F8Nhuzjk8S4cVvZjXy48x0HTmvBHRtG0yNliEoTuXlmMohnSbmLVTAEl/5kFTVfiIMeyBUV5pLD0tWduPbNQuCNk2Xm7cEcgb2Ln'
+'S1nBwh0jTbRlpwC/vzHQFjIWQVyj89lDI/uWrPawNS9ozQsU0qV171TOXf3BbrqujW47RW9+NGR9bOTAx+a0UfmyzKZNi5it45fH'
+'INVs2Lw5aN78kS19ye4M2zcG7RsDHrp0b7B439wZuumx4P7H6f5B2r7xtn3oY6hRGLQXTsvpLfuDpQ3zKfSh08Em7x37mYjVdj11'
+'MnXKHLYWBa1FkbSMm6obqqmnQmklE8pIRhajiIYyNoczKqapCXXEljbVELJtQFfFWQwqp/cEix6aOz7Rchs15siY6gk5NkkexL3Y'
+'FLRvCnRNDwQ3755X0/ZNt+2+jy22sMUVtLgCttfO3jo7fWymLVSwY+4yDTtbIgbLRO1Y0+i+VRWhNY7rvqqbqEIv5t5mwpK+WkYo'
+'7WGFM6hwTqkD9gVFwbKMixIE9j3atW/u6Nz++VK643H6eCfdeZrO8dJd5z8hiH6yTnaP+YM081bZCRmtyV5BOu5J2X9fqSUJ665P'
+'V6tYtoS0iCFlwjt28Kv7gTMh7TerJpZ8TxBuCGbp9ytMjdWKH+j22RtrZPOWgiYrMV9jbjIp3zOSUFp1TTny97JJVIr0ah2nh018'
+'AeE6OXE8PIkofqW0r6gej/WblChAK6oJCvbxGtHFve0Kj2zXLgYSFPUW+Mgc7GiU0kcEdOwZUvIrcdodwVEJoE0pXrpD2j/fQ8b7'
+'Ek1JIwKUbUoMFZOSlB5Nh6ddIUplqpKSkUK6urbNCTXNZKFCWljY8+ja5SYI3wHAjqFS7TF6TAy+PoalJ31dbYqI7QVS1dzCeC6w'
+'wBMCuP8Mr1t8R9qxwABjkrlZkGwaulAK0PDTjBP3OQyNmHad3raldNvpz1QYDVyKheQ/waB+naReRn8+a5cGdfNI7qELJa5u79XB'
+'EheHPS8RwKdjsR1bmNL9q40MdPoms1LGAqcxrLjB58dLId2YS/dXag6k8IrrV3oGc4EELvr9R67PlIBbGBSJWymfCEYiYJ8HpJil'
+'rDIRGz92loAKvqiivP7ugf5Fdde5gd4u3+CianCIQmrGotk72NXb2zl8EUk8pAj4FlXdvT29Q4OxgpznzXFrGHyyYuhCJ2oGnkrn'
+'IMYgLyrgx6ICHl5UBEsQvVnlbPEWCM+NiZwoyzK10hxx5lx/avKpsNMddLpDzs1hZ0XQWTGzIeTcPmYYVSzZUieGvrHz1a5AwSsX'
+'RvdF9OaJiud3LqVk0YasZTmaZZcNhME+ceZ6z2TPq2dv+l/2v3EsjGRc6d53zr7b//3+YKmHPt4RzDkRSj0Z1J9EojSehI5oOiNa'
+'40QVrUmLS6yzxMfRR3TlM4rpyzMds2dmj85lzh+d30+3Hac1HRFb9rKaUFpXCIVS9elqJhYEMqVZEq38IXoISnSQCUa/VWvYl0+8'
+'k++qV8r/VkGiclHV4/Nf8F2VFgajvyNh4CEhn5qfjAamRyd8NLG/xHJsCsSBmCitFf32yyTPJiXPJmPOJv1yLCgkjPHEbKb5SQjS'
+'BEcz1i0oFNHYRxEyOTcJMjlPUlDUtctFgiI5BnRTQkFRkMgow4JCgQWFDAsKuYSgMAkEhRqb0mzcLjK93hEKAR0nBDgLCO+4wNsw'
+'fbDVD4UfigEoLkJxCQqgjhJMiQ7JKRHPhtjQqOWAU8yiNKylUUNQDENxGYorirU2S5QijJ9EWXfxosJL9TCTHXUNiicVQmtjjbt4'
+'UY++zU70cXZ29XdTz6DKH8KMl4tnvLsSM9506rJMqUT6eSqwXTM5t0LmDYHaQB1tLkRTXbYrYH/lxLT1lcde8EzYJ7yTzhcenSFH'
+'ZUu5+YGqV65OV7zy9AuDE1VT5GT1C0/N5I0qllX/U899TlYJTkNWzJhmVDa2D1ThNG6yy9y3hXhni6melP8tQaJyUdPZCcx7nZ2s'
+'1fz1N1zNXiRZz1x1eQbOef2uE0eHIaH9z1++5WrvG6K8pfsZJxUS7pgnD0xrj48CttfLlWVVLpaaH0zseRhT8kXD4IXei50sOBMz'
+'6i/a+wb8PZ0XB/r60K7OIYYRfriY4NNjH2YOuboo7+A5H0aNYjY/2Nfrd20b3OWipmDUy1taWtwkg5+VM0MeihY4wLDfk9QLMvwH'
+'fyXkfvd7DCsrTshzl+AY7Ov4EQ2DeVE7dA5S4EGPYRmHOkdwJHgYeQiz+qJ6yNfnOzMwRCk5F82itq71aOfR1oP1LZSNB8XshdMO'
+'4NRApIghH/At8AZw5HPnoqau1lPfua+pjfm8fg4FTIkUqNLU+ySbbntRAdT1VA8fBF0MH2gItmDZbVE+6BuiHpNx/LJNUIAfkDoG'
+'xfNQvATFDL5j7rNctDf5IWLjoO/qmQEv1c0G/EHkCxUi1obl4UAQk5z72v8Zil9D8a9QEHBUAYUF5/+CwglFBhTZUACkhiohuezk'
+'NVA8AsV+KICvkmqBoh2KLSSH/vRi0CgU56DwQ0GRLNcL9SQUz0Lxe1D8ARSjOFkSFC9A8XUoXoTiFSj+DIq/5DMvLULxERT/iEkK'
+'4cmojuKxQGnhmf6a884tmjkEC/pMuvt8FJUFx21Q7IeiBIpeqJkKPMhnvF0XOi8N+6ir/AkXocYAFAD1pGgogvhlQrGAsxxA8VMo'
+'wlBEoPgQip9BsQTF30PxERT/AMVdKP4PKJ6Et/Nz2PoYin+E4r9g+mAMsoXi/4Lin6D4r1D8Nyj+GYr/G4pFjMCBVv4f2Pp/oViG'
+'4h4UK1D8EgNvofjvUHyG+wJn/Ao/LCg+geJTKH4IB34JxW/g5/8Hxb/IuMTHoGBRJBQyKFzwLSpgSy7n8tj/K5famEkAmcpltGJy'
+'Mqg4skiGpAeDadUcDIgJ4scBxzhs1Mh5NpmFNAunQmOpQoFretHS6z/b6+8dusrNVIzsK+OXzW7AFjhwGOGkqekf6B7u8+2mxlEb'
+'oK4M/iOaGtAETJK/NBGk7mcE+mf6GWH9GaH/GWHE/yx4D2z/A1H0D0Q+ki/Gh0e0EXPmiCGid4xoItbsEROa5WnCctdoGtEt6zhS'
+'5T1je6a23qy+UX1zz4090ztCmVUh/TZ0gs4wXjhWOF4yVjLxBJ23NaSrHFFHWIblmrGaKU2gLKSvQBVNlvGesR5IWzG1I9AZMm0b'
+'0UdSbCPmX6gtE3unrobsRR8qtEh31vdhF2m/LILkUeOXG0ePfOXgXUL2nP7L+tHGqaHbxMYI++tgYONtohDdg80xYkY9dabThA1J'
+'ttQ0mkiJ2FNpwvqhI+0b7ejXiiqLtK+gLz69haQJx4pCSW5ZMTlJy+rWCyRZtDIk16PjGVWkZaWPlJP7yHsGQm0a7Q1snKkNqraP'
+'yFctOnLzRH3YXha0l60S6MdKmgGdnqUlzcuphN6O7lprHVFFdDa0ZU2bKgxspy3FI8YVlQo1alGQxhVDi4y03kMjgNR8RbuK9pes'
+'WJSkdcWkgMJOFqyUKMiyFYOC3LFiIMndKyqS3LSikpPbV3RaMnMl1U5uXCkxkhUrOVbSsVKkJs0rKRpUpMpQT3RO1MrWdFRsV6F9'
+'6Iol0FQbuWLQo50Z6WT+ynZ8OR3pXEnDW7hruNChBjPSUFFlQ/0o1sEZ+IAGFXYLaVvdqCfLVzJspHW12ICk+UpOFelcRjNiVg5N'
+'pK0oakmydGW/LJdMX64j0fALE5bbhIVOK56pChI7wsTuILF7gXgkQmi5I2UzQ0GiJkzUBYm6BWKf4EjRjD1IbA8TNej4AoGeQwaZ'
+'srIjm0xZRm9QpgyT9iBpn7oy1UuTdposuifbQg6R6FOXuZfx5ko3KSNL0Ujg6gYOBGpw3S33ZMMkmQd1K5bx5opf/iTq+vJTcr72'
+'YsrFD7V7l5WEzLFMyGWyexoLafylFm0tw9ZyAa6ZGUT/8rbSZCZNVt6TZZFWaLVqGbZWalq0ZCO5eiYlEz20XTZyv3y12EGWr27J'
+'R0UjCZtlBag4TDpRubUIFUfJPFTuJ+GMGj35JLmaZUWbBRrSR67YdeRZcjUjFe3YkoaqbU9Fg2LLRnLDyiHSSlIkVLOu2NFLXbU4'
+'yO2rZSnk0+RKkZncK1vJjx6yo7NKzOQwKdyZQe5Z3ZEKnctFh+vI4+iDWKVk2aiZ3YWoOEoWo/0dZC5ZvVpHVqEu9KEbMK6UKcgz'
+'aHBZyTp0eSPakYMLO1m5UgJFmZwcIFd0euheBr7NStTOeXIDuugB8iHUzjUSDaeVYisqCgyoyHKRx8iVfaQefQUZW8ma1fPkDnTe'
+'ELmTrFq9TNpRWeIia1ANLaqRqkWbqaWkl1x9nMyHvjSSGeRh2cquXeRj5MoT5GES9eesTE32yVZS1OiLTbGhohh/uyqyWbZiSSN3'
+'rFah57lSpUYjLGUzqn+STCdVy9ujw+yJqfN46LjvyRykCt5x8TJsLW8hFIbRayF5Opq3aF3egiIfb+xZUDwS0ZmWZRptRsRgDhtc'
+'tw2uSHZeJC0jsqkAqc/GvHuEwmi6pyT0ZvRTkfHpsh0vM8u0GR8arLR99+yl2S46pW7BsBcTGTx/YOLSePNY82+WlagKk5yQdqcc'
+'3k3Qu1VHSuRBRc6RQnmwUIm2/weylni8'
 )
-def relay_user_message_to_admin(message):
-    target_id = message.from_user.id
-    if ADMIN_CHAT_TARGET.get(ADMIN_ID) != target_id:
-        # session was ended on admin's side but not cleaned up for this user
-        USER_IN_ADMIN_CHAT.discard(target_id)
-        return
-    row = get_user_row(target_id)
-    name = md_escape((row['first_name'] if row else "") or "Unknown")
-    uname = f"@{md_escape(row['username'])}" if (row and row['username']) else "no-username"
-    try:
-        bot.send_message(ADMIN_ID, f"📩 **Reply from {name} ({uname}, `{target_id}`):**")
-    except Exception:
-        pass
-    try:
-        bot.copy_message(ADMIN_ID, message.chat.id, message.message_id)
-    except Exception:
-        pass
 
-# ==================== CALLBACK ROUTER ====================
-@bot.callback_query_handler(func=lambda call: True)
-def callback_handler(call):
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
-
-    user_id = call.from_user.id
-    chat_id = call.message.chat.id
-    msg_id = call.message.message_id
-    data = call.data
-
-    if user_id != ADMIN_ID and is_banned(user_id) and not data.startswith("main_menu"):
-        send_or_edit(chat_id, f"🚫 **আপনাকে Ban করা হয়েছে।**\nAdmin: {_support_line()}", None, msg_id)
-        return
-
-    if data != "check_join" and user_id != ADMIN_ID:
-        missing = user_missing_channels(user_id)
-        if missing:
-            render_join_gate(chat_id, missing, msg_id)
-            return
-
-    try:
-        _route_callback(call, user_id, chat_id, msg_id, data)
-    except Exception as e:
-        print(f"⚠️ callback_handler error for data='{data}', user={user_id}: {e}")
-        try:
-            bot.send_message(chat_id, "❌ **একটি সমস্যা হয়েছে, আবার চেষ্টা করুন।**")
-        except Exception:
-            pass
-
-def _route_callback(call, user_id, chat_id, msg_id, data):
-    if data == "check_join":
-        missing = user_missing_channels(user_id)
-        if missing:
-            render_join_gate(chat_id, missing, msg_id)
-        else:
-            try_credit_referral_bonus(user_id)
-            send_or_edit(chat_id, "✅ **Verification সফল হয়েছে! আপনি এখন বট ব্যবহার করতে পারবেন।**", main_menu_keyboard(user_id), msg_id)
-
-    elif data == "main_menu":
-        send_or_edit(chat_id, "🏠 **Main Navigation Menu:**", main_menu_keyboard(user_id), msg_id)
-
-    # ---------------- PROFILE ----------------
-    elif data == "profile":
-        render_profile(chat_id, user_id, msg_id)
-
-    elif data == "deposit_start":
-        m = bot.send_message(chat_id, "💰 **কত টাকা Deposit করতে চান? (শুধু সংখ্যা লিখুন)**")
-        bot.register_next_step_handler(m, process_deposit_amount)
-
-    elif data.startswith("depmethod_"):
-        _, amount, method_id = data.split("_")
-        render_deposit_method_detail(chat_id, int(amount), int(method_id), msg_id)
-
-    elif data.startswith("depsubtrx_"):
-        _, amount, method_id = data.split("_")
-        m = bot.send_message(chat_id, "✍️ **Payment করার পর ব্যবহৃত TrxID টি লিখে পাঠান:**")
-        bot.register_next_step_handler(m, process_trx_id, 'deposit', int(amount), int(method_id))
-
-    # ---------------- PRIME ZONE: PLAN LIST ----------------
-    elif data == "prime_zone":
-        render_prime_zone(chat_id, user_id, msg_id)
-
-    elif data.startswith("planview_"):
-        plan_id = int(data.split("_")[1])
-        render_plan_view(chat_id, plan_id, msg_id)
-
-    elif data.startswith("payplan_"):
-        plan_id = int(data.split("_")[1])
-        render_payment_methods(chat_id, user_id, plan_id, msg_id)
-
-    elif data.startswith("paymethod_"):
-        _, plan_id, method_id = data.split("_")
-        render_method_detail(chat_id, int(plan_id), int(method_id), msg_id)
-
-    elif data.startswith("subtrx_"):
-        _, plan_id, method_id = data.split("_")
-        m = bot.send_message(chat_id, "✍️ **Payment করার পর ব্যবহৃত TrxID টি লিখে পাঠান:**")
-        bot.register_next_step_handler(m, process_trx_id, 'plan', int(plan_id), int(method_id))
-
-    elif data.startswith("balpay_"):
-        plan_id = int(data.split("_")[1])
-        process_balance_payment(chat_id, user_id, plan_id, msg_id)
-
-    elif data.startswith("gapstart_"):
-        plan_id = int(data.split("_")[1])
-        render_gap_methods(chat_id, user_id, plan_id, msg_id)
-
-    elif data.startswith("gapmethod_"):
-        _, plan_id, method_id = data.split("_")
-        render_gap_method_detail(chat_id, user_id, int(plan_id), int(method_id), msg_id)
-
-    elif data.startswith("gapsubtrx_"):
-        _, plan_id, method_id = data.split("_")
-        m = bot.send_message(chat_id, "✍️ **Payment করার পর ব্যবহৃত TrxID টি লিখে পাঠান:**")
-        bot.register_next_step_handler(m, process_trx_id, 'plan_gap', int(plan_id), int(method_id))
-
-    elif data == "my_subscription":
-        row = get_user_row(user_id)
-        if is_prime_user(user_id):
-            expire_str = row['prime_expire'] if row and row['prime_expire'] else "Unlimited (Admin)"
-            msg = f"🌟 **Your Prime VIP is Active!**\n⏳ **Expires on:** `{expire_str}`\n🤖 **Bot Limit:** `{get_bot_limit(user_id)}`"
-        else:
-            msg = "❌ **You do not have an active Prime VIP subscription.**"
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Back to Prime Zone", callback_data="prime_zone", style=PRIMARY))
-        send_or_edit(chat_id, msg, markup, msg_id)
-
-    elif data == "admin_panel":
-        if user_id != ADMIN_ID: return
-        render_admin_panel(chat_id, msg_id)
-
-    # ---------------- ADMIN: REFERRAL BONUS ----------------
-    elif data == "admin_setref":
-        if user_id != ADMIN_ID: return
-        current = get_referral_bonus_tk()
-        m = bot.send_message(chat_id, f"👥 **প্রতি Referral-এ কত TK দিতে চান? (বর্তমান: {current} TK)**\nশুধু সংখ্যা লিখুন:")
-        bot.register_next_step_handler(m, process_admin_setref)
-
-    # ---------------- ADMIN: SUPPORT / OFFICIAL CHANNEL ----------------
-    elif data == "admin_supportsettings":
-        if user_id != ADMIN_ID: return
-        render_support_settings(chat_id, msg_id)
-
-    elif data == "admin_setadminsupport":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "📞 **নতুন Admin Support Username লিখুন (@ ছাড়া):**")
-        bot.register_next_step_handler(m, process_admin_setadminsupport)
-
-    elif data == "admin_removeadminsupport":
-        if user_id != ADMIN_ID: return
-        set_setting("admin_support_username", "")
-        render_support_settings(chat_id, msg_id)
-
-    elif data == "admin_setofficialchannel":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "📢 **নতুন Official Channel Link লিখুন:**\nউদাহরণ: `https://t.me/yourchannel` অথবা Private/Folder Link")
-        bot.register_next_step_handler(m, process_admin_setofficialchannel)
-
-    elif data == "admin_removeofficialchannel":
-        if user_id != ADMIN_ID: return
-        set_setting("official_channel_link", "")
-        render_support_settings(chat_id, msg_id)
-
-    # ---------------- ADMIN: GLOBAL FREE PLAN SETTINGS ----------------
-    elif data == "admin_freeplansettings":
-        if user_id != ADMIN_ID: return
-        render_free_plan_settings(chat_id, msg_id)
-
-    elif data == "admin_togglefreeplan":
-        if user_id != ADMIN_ID: return
-        set_free_plan_enabled(not is_free_plan_enabled())
-        render_free_plan_settings(chat_id, msg_id)
-
-    elif data == "admin_setfreeplanconfig":
-        if user_id != ADMIN_ID: return
-        bots, days, hours, minutes = get_free_plan_config()
-        m = bot.send_message(
-            chat_id,
-            f"🆓 **Free Plan এর জন্য নতুন লিমিট লিখুন এই ফরম্যাটে:**\n`bots-days-hours-minutes`\n\n"
-            f"উদাহরণ: `2-0-0-10` (২টি Bot, ১০ মিনিট হোস্টিং টাইম, এরপর আর হোস্ট করা যাবে না — Plan কিনতে হবে)\n"
-            f"সময় Unlimited রাখতে চাইলে days-hours-minutes সব `0` দিন।\n\n"
-            f"বর্তমান: `{bots}-{days}-{hours}-{minutes}`"
-        )
-        bot.register_next_step_handler(m, process_admin_setfreeplanconfig)
-
-    # ---------------- ADMIN: FORCE-JOIN CHANNELS ----------------
-    elif data == "admin_forcechannels":
-        if user_id != ADMIN_ID: return
-        render_admin_forcechannels(chat_id, msg_id)
-
-    elif data == "admin_addforcechannel":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(
-            chat_id,
-            "📢 **চ্যানেলের Username লিখুন (@ সহ বা ছাড়া):**\n"
-            "উদাহরণ: `@devoloperjihad` অথবা `devoloperjihad`\n\n"
-            "⚠️ শুধু Public Username Supported — Link সাপোর্ট করা হয় না। বট অবশ্যই ঐ চ্যানেলে Admin থাকতে হবে।"
-        )
-        bot.register_next_step_handler(m, process_admin_addforcechannel)
-
-    elif data.startswith("admin_delforcechannel_"):
-        if user_id != ADMIN_ID: return
-        ch_id = int(data.split("_")[-1])
-        delete_force_channel(ch_id)
-        render_admin_forcechannels(chat_id, msg_id)
-
-    elif data.startswith("admin_toggleforcechannel_"):
-        if user_id != ADMIN_ID: return
-        ch_id = int(data.split("_")[-1])
-        toggle_force_channel(ch_id)
-        render_admin_forcechannels(chat_id, msg_id)
-
-    # ---------------- ADMIN: PLANS ----------------
-    elif data == "admin_plans":
-        if user_id != ADMIN_ID: return
-        render_admin_plans(chat_id, msg_id)
-
-    elif data == "admin_addplan":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "🗂️ **নতুন প্ল্যান লিখুন এই ফরম্যাটে:**\n`bots-days-price`\nউদাহরণ: `4-30-100`")
-        bot.register_next_step_handler(m, process_admin_addplan, "standard")
-
-    elif data.startswith("admin_editplan_"):
-        if user_id != ADMIN_ID: return
-        plan_id = int(data.split("_")[-1])
-        m = bot.send_message(chat_id, f"✏️ **Plan `#{plan_id}` এর নতুন তথ্য লিখুন এই ফরম্যাটে:**\n`bots-days-price`\nউদাহরণ: `4-30-100`")
-        bot.register_next_step_handler(m, process_admin_editplan, plan_id)
-
-    elif data.startswith("admin_planstatus_"):
-        if user_id != ADMIN_ID: return
-        plan_id = int(data.split("_")[-1])
-        toggle_plan_status(plan_id)
-        render_admin_plans(chat_id, msg_id)
-
-    elif data.startswith("admin_delplan_"):
-        if user_id != ADMIN_ID: return
-        plan_id = int(data.split("_")[-1])
-        delete_plan(plan_id)
-        render_admin_plans(chat_id, msg_id)
-
-    # ---------------- ADMIN: PAYMENT METHODS ----------------
-    elif data == "admin_methods":
-        if user_id != ADMIN_ID: return
-        render_admin_methods(chat_id, msg_id)
-
-    elif data == "admin_addmethod":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "💳 **নতুন Payment Method লিখুন এই ফরম্যাটে:**\n`Name-Details`\nউদাহরণ: `bKash-017XXXXXXXX` অথবা `USDT(TRC20)-Txxxxxxxxxxxxxxxxxxxx`")
-        bot.register_next_step_handler(m, process_admin_addmethod)
-
-    elif data.startswith("admin_methodstatus_"):
-        if user_id != ADMIN_ID: return
-        method_id = int(data.split("_")[-1])
-        toggle_method_status(method_id)
-        render_admin_methods(chat_id, msg_id)
-
-    elif data.startswith("admin_delmethod_"):
-        if user_id != ADMIN_ID: return
-        method_id = int(data.split("_")[-1])
-        delete_method(method_id)
-        render_admin_methods(chat_id, msg_id)
-
-    # ---------------- ADMIN: PAYMENT REQUESTS ----------------
-    elif data == "admin_pending_trx":
-        if user_id != ADMIN_ID: return
-        render_pending_trx(chat_id, msg_id)
-
-    elif data.startswith("trxaccept_"):
-        if user_id != ADMIN_ID: return
-        req_id = int(data.split("_")[1])
-        decide_trx(chat_id, msg_id, req_id, "accepted")
-
-    elif data.startswith("trxreject_"):
-        if user_id != ADMIN_ID: return
-        req_id = int(data.split("_")[1])
-        decide_trx(chat_id, msg_id, req_id, "rejected")
-
-    elif data.startswith("admin_trx_history_"):
-        if user_id != ADMIN_ID: return
-        page = int(data.split("_")[-1])
-        render_trx_history(chat_id, msg_id, page)
-
-    elif data.startswith("admin_deposit_history_"):
-        if user_id != ADMIN_ID: return
-        page = int(data.split("_")[-1])
-        render_deposit_history(chat_id, msg_id, page)
-
-    # ---------------- ADMIN: USERS ----------------
-    elif data.startswith("admin_users_"):
-        if user_id != ADMIN_ID: return
-        page = int(data.split("_")[-1])
-        render_all_users(chat_id, msg_id, page)
-
-    elif data == "admin_search_user":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "🔍 **যে User কে খুঁজতে চান তার Username অথবা User ID পাঠান।**")
-        bot.register_next_step_handler(m, process_admin_search_user)
-
-    elif data.startswith("admin_user_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        render_user_detail(chat_id, target_id, msg_id)
-
-    elif data.startswith("admin_ban_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        set_ban(target_id, 1)
-        try:
-            bot.send_message(target_id, f"🚫 **আপনাকে Admin কর্তৃক Ban করা হয়েছে।**\nAdmin: {_support_line()}")
-        except Exception:
-            pass
-        render_user_detail(chat_id, target_id, msg_id)
-
-    elif data.startswith("admin_unban_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        set_ban(target_id, 0)
-        try:
-            bot.send_message(target_id, "✅ **আপনার Ban তুলে নেওয়া হয়েছে। আপনি এখন আবার সার্ভিস ব্যবহার করতে পারবেন।**")
-        except Exception:
-            pass
-        render_user_detail(chat_id, target_id, msg_id)
-
-    elif data.startswith("admin_addbal_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        m = bot.send_message(chat_id, f"💰 **User `{target_id}` এর Balance-এ কত Taka Add করবেন? (শুধু সংখ্যা লিখুন)**")
-        bot.register_next_step_handler(m, process_admin_addbal, target_id)
-
-    elif data.startswith("admin_cutbal_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        m = bot.send_message(chat_id, f"💸 **User `{target_id}` এর Balance থেকে কত Taka Cut করবেন? (শুধু সংখ্যা লিখুন)**")
-        bot.register_next_step_handler(m, process_admin_cutbal, target_id)
-
-    elif data.startswith("admin_giveplan_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        m = bot.send_message(
-            chat_id,
-            f"🎁 **User `{target_id}` কে Custom Plan দিন এই ফরম্যাটে:**\n`bots-days`\nউদাহরণ: `5-30` (৫টি বট, ৩০ দিন — বর্তমান Plan এর সাথে যোগ হবে)"
-        )
-        bot.register_next_step_handler(m, process_admin_giveplan, target_id)
-
-    elif data.startswith("admin_edituserplan_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        m = bot.send_message(
-            chat_id,
-            f"✏️ **User `{target_id}` এর Plan Edit করুন এই ফরম্যাটে:**\n`bots-days`\nউদাহরণ: `5-30` (এটি বর্তমান Plan সম্পূর্ণ Replace/Overwrite করে দেবে, যোগ হবে না)"
-        )
-        bot.register_next_step_handler(m, process_admin_edituserplan, target_id)
-
-    elif data.startswith("admin_removeuserplan_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        remove_user_plan(target_id)
-        try:
-            bot.send_message(target_id, "⚠️ **আপনার Prime Plan Admin কর্তৃক Remove করা হয়েছে।**")
-        except Exception:
-            pass
-        render_user_detail(chat_id, target_id, msg_id)
-
-    elif data.startswith("admin_chat_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        start_admin_chat(chat_id, target_id)
-
-    elif data == "admin_chat_end":
-        if user_id != ADMIN_ID: return
-        end_admin_chat(chat_id)
-
-    # ---------------- ADMIN: BOTS ----------------
-    elif data == "admin_bots_menu":
-        if user_id != ADMIN_ID: return
-        render_bots_category_menu(chat_id, msg_id)
-
-    elif data.startswith("admin_botscat_"):
-        if user_id != ADMIN_ID: return
-        parts = data.split("_")
-        page = int(parts[-1])
-        category = parts[2]
-        render_all_bots(chat_id, msg_id, category, page)
-
-    elif data.startswith("admin_catzip_"):
-        if user_id != ADMIN_ID: return
-        category = data.split("_", 2)[-1]
-        send_category_zip_to_admin(chat_id, category)
-
-    elif data.startswith("admin_botview_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        render_admin_bot_detail(chat_id, bot_id, msg_id)
-
-    elif data.startswith("admin_botstart_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        start_bot_action(chat_id, bot_id, msg_id, admin_view=True)
-
-    elif data.startswith("admin_botstop_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        stop_bot_action(chat_id, bot_id, msg_id, admin_view=True)
-
-    elif data.startswith("admin_botrestore_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        admin_restore_bot(bot_id)
-        render_admin_bot_detail(chat_id, bot_id, msg_id)
-
-    elif data.startswith("admin_botlock_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        admin_lock_bot(bot_id)
-        render_admin_bot_detail(chat_id, bot_id, msg_id)
-
-    elif data.startswith("admin_botunlock_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        admin_unlock_bot(bot_id)
-        render_admin_bot_detail(chat_id, bot_id, msg_id)
-
-    elif data.startswith("admin_botfile_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        send_bot_file_to_admin(chat_id, bot_id)
-
-    elif data.startswith("admin_userzip_"):
-        if user_id != ADMIN_ID: return
-        target_id = int(data.split("_")[-1])
-        send_user_zip_to_admin(chat_id, target_id)
-
-    elif data.startswith("admin_botlogs_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        show_logs_action(chat_id, bot_id, msg_id, admin_view=True)
-
-    elif data.startswith("admin_botdel_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        delete_bot_action(chat_id, bot_id, msg_id, admin_view=True)
-
-    elif data.startswith("admin_rewrite_"):
-        if user_id != ADMIN_ID: return
-        bot_id = int(data.split("_")[-1])
-        ADMIN_REWRITE_STATE[user_id] = bot_id
-        bot.send_message(
-            chat_id,
-            "📤 **নতুন `.py` অথবা `.zip` (main.py + requirements.txt সহ) ফাইল পাঠান।**\n\n"
-            "⚠️ পাঠানোর সাথে সাথে পুরাতন ফাইলটি **Permanently Delete** হয়ে যাবে — এটি আর ফিরিয়ে আনা যাবে না, "
-            "এবং User-ও পুরাতন ফাইল পাবে না।"
-        )
-
-    # ---------------- ADMIN: RICH BROADCAST ----------------
-    elif data == "admin_broadcast":
-        if user_id != ADMIN_ID: return
-        start_broadcast_wizard(chat_id)
-
-    elif data == "bcast_mode_forward":
-        if user_id != ADMIN_ID: return
-        BROADCAST_STATE[user_id] = {"mode": "forward"}
-        m = bot.send_message(chat_id, "↪️ **এখন যে মেসেজটি Forward করতে চান সেটি এই চ্যাটে Forward করুন।**")
-        bot.register_next_step_handler(m, process_broadcast_forward_capture)
-
-    elif data == "bcast_mode_compose":
-        if user_id != ADMIN_ID: return
-        BROADCAST_STATE[user_id] = {"mode": "compose"}
-        markup = types.InlineKeyboardMarkup()
-        markup.add(
-            mk_btn("🖼️ মিডিয়া সহ পাঠাবো", callback_data="bcast_compose_media", style=PRIMARY),
-            mk_btn("✏️ শুধু Text পাঠাবো", callback_data="bcast_compose_text", style=SUCCESS)
-        )
-        send_or_edit(chat_id, "🎬 **মিডিয়া সহ পাঠাবেন নাকি শুধু Text?**", markup)
-
-    elif data == "bcast_compose_media":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "🖼️ **এখন Photo/Video/Document (caption সহ চাইলে) পাঠান:**")
-        bot.register_next_step_handler(m, process_broadcast_media_capture)
-
-    elif data == "bcast_compose_text":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "✏️ **এখন Broadcast এর Text লিখে পাঠান:**")
-        bot.register_next_step_handler(m, process_broadcast_text_capture)
-
-    elif data == "bcast_btn_no":
-        if user_id != ADMIN_ID: return
-        st = BROADCAST_STATE.get(user_id, {})
-        st["buttons"] = []
-        BROADCAST_STATE[user_id] = st
-        render_broadcast_preview(chat_id, user_id)
-
-    elif data == "bcast_btn_yes":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(
-            chat_id,
-            "🔘 **বাটনগুলো লিখুন, প্রতি লাইনে একটি, ফরম্যাট:**\n`Button Name - https://link.com`\n\n"
-            "একাধিক বাটনের জন্য একাধিক লাইন লিখুন।"
-        )
-        bot.register_next_step_handler(m, process_broadcast_buttons_capture)
-
-    elif data.startswith("bcastcolor_"):
-        if user_id != ADMIN_ID: return
-        idx = int(data.split("_")[-1])
-        st = BROADCAST_STATE.get(user_id)
-        if st and "buttons" in st and 0 <= idx < len(st["buttons"]):
-            cur = st["buttons"][idx].get("style", PRIMARY)
-            nxt = STYLE_CHOICES[(STYLE_CHOICES.index(cur) + 1) % len(STYLE_CHOICES)] if cur in STYLE_CHOICES else PRIMARY
-            st["buttons"][idx]["style"] = nxt
-        render_broadcast_preview(chat_id, user_id, msg_id)
-
-    elif data == "bcast_send":
-        if user_id != ADMIN_ID: return
-        execute_broadcast(chat_id, user_id)
-
-    elif data == "bcast_cancel":
-        if user_id != ADMIN_ID: return
-        BROADCAST_STATE.pop(user_id, None)
-        send_or_edit(chat_id, "❌ **Broadcast বাতিল করা হয়েছে।**", admin_panel_keyboard(), msg_id)
-
-    elif data == "admin_genkey":
-        if user_id != ADMIN_ID: return
-        m = bot.send_message(chat_id, "🎟️ **নতুন Redeem Code লিখুন এই ফরম্যাটে:**\n`tk-uses`\nউদাহরণ: `50-5` (৫ জন ইউজার ব্যবহার করতে পারবে, প্রত্যেকে পাবে 50 TK Wallet Balance — কোনো Plan Activate হবে না)")
-        bot.register_next_step_handler(m, process_admin_genkey)
-
-    elif data == "server_stats":
-        if user_id != ADMIN_ID: return
-        render_server_stats(chat_id, msg_id)
-
-    elif data == "upload_info":
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-        send_or_edit(chat_id, "📥 **Please send your `.py` Python file directly into this chat.**", markup, msg_id)
-
-    elif data == "referral_info":
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute("SELECT referral_count FROM users WHERE user_id = ?", (user_id,))
-        row = cursor.fetchone()
-        ref_count = row['referral_count'] if row else 0
-        conn.close()
-
-        bonus = get_referral_bonus_tk()
-        ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
-        msg = (
-            f"👥 **Referral Program**\n"
-            f"━━━━━━━━━━━━━━━━━━━\n"
-            f"Invite friends to earn Wallet Balance!\n\n"
-            f"🔗 **Your Link:**\n`{ref_link}`\n\n"
-            f"📊 **Referrals:** `{ref_count}` user(s)\n"
-            f"🎁 **Reward:** `{bonus}` TK per new referral (credited instantly to your Wallet)."
-        )
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-        send_or_edit(chat_id, msg, markup, msg_id)
-
-    elif data == "help_guide":
-        help_msg = (
-            f"❓ **Help & Guide**\n\n"
-            f"1️⃣ Upload `.py` file.\n"
-            f"2️⃣ Go to **My Hosted Bots**.\n"
-            f"3️⃣ Press ▶️ **Start Bot**.\n"
-            f"4️⃣ Check **Live Logs** if errors occur."
-        )
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-        send_or_edit(chat_id, help_msg, markup, msg_id)
-
-    elif data == "claim_code":
-        m = bot.send_message(chat_id, "🎟️ **Enter your Redeem Code:**")
-        bot.register_next_step_handler(m, process_claim_code)
-
-    elif data == "my_bots":
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM hosted_bots WHERE user_id = ? AND deleted_by_user = 0", (user_id,))
-        bots = cursor.fetchall()
-        conn.close()
-
-        if not bots:
-            markup = types.InlineKeyboardMarkup()
-            markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-            send_or_edit(chat_id, "❌ **No uploaded bots found.**", markup, msg_id)
-            return
-
-        markup = types.InlineKeyboardMarkup()
-        for b in bots:
-            if b['upload_status'] == 'pending':
-                icon = "⏳"
-            elif b['locked'] == 1:
-                icon = "🔒"
-            elif b['status'] == 'running' and b['pid'] and psutil.pid_exists(b['pid']):
-                icon = "🟢"
-            else:
-                icon = "🔴"
-            markup.add(mk_btn(f"{icon} {b['filename']}", callback_data=f"manage_{b['id']}", style=PRIMARY))
-
-        markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-        send_or_edit(chat_id, "⚙️ **Select a bot to manage:**", markup, msg_id)
-
-    elif data.startswith("manage_"):
-        bot_id = int(data.split("_")[1])
-        render_bot_control(chat_id, bot_id, msg_id)
-
-    elif data.startswith("startbot_"):
-        bot_id = int(data.split("_")[1])
-        start_bot_action(chat_id, bot_id, msg_id)
-
-    elif data.startswith("stopbot_"):
-        bot_id = int(data.split("_")[1])
-        stop_bot_action(chat_id, bot_id, msg_id)
-
-    elif data.startswith("logbot_"):
-        bot_id = int(data.split("_")[1])
-        show_logs_action(chat_id, bot_id, msg_id)
-
-    elif data.startswith("clearlog_"):
-        bot_id = int(data.split("_")[1])
-        clear_logs_action(chat_id, bot_id, msg_id)
-
-    elif data.startswith("piplist_"):
-        bot_id = int(data.split("_")[1])
-        show_pip_action(chat_id, bot_id, msg_id)
-
-    elif data.startswith("delbot_"):
-        bot_id = int(data.split("_")[1])
-        soft_delete_bot_action(chat_id, bot_id, msg_id)
-
-    elif data.startswith("sendcmd_"):
-        bot_id = int(data.split("_")[1])
-        m = bot.send_message(
-            chat_id,
-            "💻 **Terminal Command পাঠান।**\n\n"
-            "যেকোনো command চলবে। উদাহরণ:\n"
-            "`pip install requests flask`\n"
-            "`python --version`\n"
-            "`ls -la`\n"
-            "`cat requirements.txt`\n\n"
-            "⚠️ Command টি Bot এর ফোল্ডারে Execute হবে।"
-        )
-        bot.register_next_step_handler(m, process_send_command, bot_id)
-
-# ==================== PROFILE / DEPOSIT ====================
-def render_profile(chat_id, user_id, msg_id=None):
-    row = get_user_row(user_id)
-    if not row:
-        send_or_edit(chat_id, "❌ **প্রোফাইল পাওয়া যায়নি।**", None, msg_id)
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as c FROM hosted_bots WHERE user_id = ? AND deleted_by_user = 0", (user_id,))
-    bot_count = cursor.fetchone()['c']
-    conn.close()
-
-    status = "👑 Prime VIP" if is_prime_user(user_id) else "🆓 Free User"
-    msg = (
-        f"👤 **My Profile**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🏷️ **Name:** `{md_escape(row['first_name']) or 'Unknown'}`\n"
-        f"🆔 **User ID:** `{user_id}`\n"
-        f"💎 **Status:** {status}\n"
-        f"🤖 **Bot Limit:** `{row['bot_limit']}` | **Hosted:** `{bot_count}`\n"
-        f"⏳ **Expire:** `{row['prime_expire'] or 'N/A'}`\n"
-        f"👛 **Wallet Balance:** `{row['balance']}` TK\n"
-        f"📊 **Referrals:** `{row['referral_count']}`"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("💰 Deposit Balance", callback_data="deposit_start", style=SUCCESS))
-    markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def process_deposit_amount(message):
-    user_id = message.from_user.id
-    try:
-        amount = int(message.text.strip())
-        if amount <= 0:
-            raise ValueError
-    except Exception:
-        bot.reply_to(message, "❌ **সঠিক সংখ্যা লিখুন (0 এর বেশি)।**")
-        return
-
-    methods = get_active_methods()
-    if not methods:
-        bot.reply_to(message, "⚠️ **এখন কোনো Payment Method Active নেই। Admin এর সাথে যোগাযোগ করুন।**")
-        return
-
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for m in methods:
-        markup.add(mk_btn(f"💠 {m['name']}", callback_data=f"depmethod_{amount}_{m['id']}", style=PRIMARY))
-    markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-    bot.send_message(message.chat.id, f"💳 **`{amount}` TK Deposit করতে কোন মাধ্যম ব্যবহার করবেন?**", parse_mode="Markdown", reply_markup=markup)
-
-def render_deposit_method_detail(chat_id, amount, method_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM payment_methods WHERE id = ?", (method_id,))
-    m = cursor.fetchone()
-    conn.close()
-
-    if not m:
-        send_or_edit(chat_id, "❌ **Payment Method পাওয়া যায়নি।**", None, msg_id)
-        return
-
-    msg = (
-        f"💳 **Deposit - {m['name']}**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📮 **Send To:** `{m['details']}`\n"
-        f"💰 **Amount:** `{amount}` TK\n\n"
-        f"📲 Payment সম্পন্ন করার পর নিচের বাটনে ক্লিক করে TrxID জমা দিন।"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🧾 I've Paid - Submit TrxID", callback_data=f"depsubtrx_{amount}_{method_id}", style=SUCCESS))
-    markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-# ==================== PRIME ZONE / PLAN FLOW ====================
-def render_prime_zone(chat_id, user_id, msg_id=None):
-    is_prime = is_prime_user(user_id)
-    row = get_user_row(user_id)
-    status = "👑 PRIME VIP MEMBER" if is_prime else "FREE PLAN USER"
-    expire_line = ""
-    if is_prime and row and row['prime_expire']:
-        expire_line = f"⏳ **মেয়াদ শেষ:** `{row['prime_expire']}`\n"
-    balance_line = f"👛 **Wallet Balance:** `{row['balance'] if row else 0}` TK\n"
-
-    plans = get_active_plans()
-
-    msg = (
-        f"👑 **PRIME VIP ZONE** 👑\n"
-        f"🎬 *Made by Sohan YT*\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 **Your Status:** {status}\n"
-        f"🤖 **Current Bot Limit:** `{get_bot_limit(user_id)}`\n"
-        f"{expire_line}"
-        f"{balance_line}\n"
-        f"🔥 **নিচে থেকে একটি Plan বেছে নিন:**"
-    )
-
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    if plans:
-        for p in plans:
-            markup.add(mk_btn(
-                f"🤖 {p['bots']} Bots | 📅 {p['days']} Days | 💰 {p['price']} TK",
-                callback_data=f"planview_{p['id']}", style=PRIMARY
-            ))
-    else:
-        msg += "\n\n⚠️ **এখন কোনো Plan চালু নেই। পরে আবার চেষ্টা করুন।**"
-
-    markup.add(mk_btn("⏳ My Subscription Status", callback_data="my_subscription", style=PRIMARY))
-    markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def render_plan_view(chat_id, plan_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-    p = cursor.fetchone()
-    conn.close()
-
-    if not p or p['active'] == 0:
-        send_or_edit(chat_id, "❌ **এই Plan টি এখন Available নেই।**", None, msg_id)
-        return
-
-    msg = (
-        f"🗂️ **Plan Details**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🤖 **Bot Limit:** `{p['bots']}` Bots\n"
-        f"📅 **Duration:** `{p['days']}` Days\n"
-        f"💰 **Price:** `{p['price']}` TK\n"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("💳 Pay Now", callback_data=f"payplan_{p['id']}", style=SUCCESS))
-    markup.add(mk_btn("🔙 Back to Plans", callback_data="prime_zone", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def render_payment_methods(chat_id, user_id, plan_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-    p = cursor.fetchone()
-    conn.close()
-
-    if not p or p['active'] == 0:
-        send_or_edit(chat_id, "❌ **এই Plan টি এখন Available নেই।**", None, msg_id)
-        return
-
-    methods = get_active_methods()
-    row = get_user_row(user_id)
-    balance = row['balance'] if row else 0
-
-    msg = (
-        f"💳 **আপনি কোন মাধ্যমে Payment করবেন?**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🗂️ Plan: `{p['bots']} Bots / {p['days']} Days`\n"
-        f"💰 Amount: `{p['price']}` TK\n"
-        f"👛 Your Balance: `{balance}` TK"
-    )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-
-    if p['price'] > 0 and balance >= p['price']:
-        markup.add(mk_btn(f"✅ Buy Now with Wallet Balance ({balance} TK)", callback_data=f"balpay_{plan_id}", style=SUCCESS))
-        msg += "\n\n👛 **আপনার Balance দিয়েই এই Plan সরাসরি কিনতে পারবেন!**"
-    elif 0 < balance < p['price']:
-        gap = p['price'] - balance
-        markup.add(mk_btn(f"👛 Use Balance + Deposit ৳{gap} to Unlock", callback_data=f"gapstart_{plan_id}", style=SUCCESS))
-        msg += f"\n\n💡 **আপনার Balance যথেষ্ট নয়। মাত্র ৳{gap} Deposit করলেই Plan Unlock হবে!**"
-
-    for m in methods:
-        markup.add(mk_btn(f"💠 Pay Full via {m['name']}", callback_data=f"paymethod_{plan_id}_{m['id']}", style=PRIMARY))
-
-    if not methods:
-        msg += "\n\n⚠️ **এখন কোনো Payment Method Active নেই। Admin এর সাথে যোগাযোগ করুন।**"
-    markup.add(mk_btn("🔙 Back", callback_data=f"planview_{plan_id}", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def render_method_detail(chat_id, plan_id, method_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-    p = cursor.fetchone()
-    cursor.execute("SELECT * FROM payment_methods WHERE id = ?", (method_id,))
-    m = cursor.fetchone()
-    conn.close()
-
-    if not p or not m:
-        send_or_edit(chat_id, "❌ **তথ্য পাওয়া যায়নি, আবার চেষ্টা করুন।**", None, msg_id)
-        return
-
-    msg = (
-        f"💳 **Payment Info - {m['name']}**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📮 **Send To:** `{m['details']}`\n"
-        f"💰 **Amount:** `{p['price']}` TK\n\n"
-        f"📲 Payment সম্পন্ন করার পর নিচের বাটনে ক্লিক করে TrxID জমা দিন। Admin Accept করলেই Plan চালু হয়ে যাবে।"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🧾 I've Paid - Submit TrxID", callback_data=f"subtrx_{plan_id}_{method_id}", style=SUCCESS))
-    markup.add(mk_btn("🔙 Back", callback_data=f"payplan_{plan_id}", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def process_balance_payment(chat_id, user_id, plan_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-    p = cursor.fetchone()
-    conn.close()
-
-    if not p or p['active'] == 0:
-        send_or_edit(chat_id, "❌ **এই Plan টি এখন Available নেই।**", None, msg_id)
-        return
-
-    row = get_user_row(user_id)
-    balance = row['balance'] if row else 0
-    if balance < p['price']:
-        send_or_edit(chat_id, "❌ **আপনার Wallet Balance যথেষ্ট নয়।**", None, msg_id)
-        return
-
-    adjust_balance(user_id, -p['price'])
-    add_prime_days(user_id, p['days'])
-    new_limit = add_bot_limit(user_id, p['bots'])
-
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO payment_requests (user_id, req_type, plan_id, method, amount, trx_id, status, created_at, decided_at) "
-        "VALUES (?, 'plan', ?, 'Wallet Balance', ?, 'WALLET-AUTO', 'accepted', ?, ?)",
-        (user_id, plan_id, p['price'], now_str, now_str)
-    )
-    conn.commit()
-    conn.close()
-
-    msg = (
-        f"✅ **Payment Successful!**\n"
-        f"🗂️ Plan: `+{p['bots']} Bots / +{p['days']} Days` Activated Instantly.\n"
-        f"🤖 New Total Bot Limit: `{new_limit}`\n"
-        f"👛 `{p['price']}` TK deducted from your Wallet."
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🔙 Main Menu", callback_data="main_menu", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def render_gap_methods(chat_id, user_id, plan_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-    p = cursor.fetchone()
-    conn.close()
-
-    if not p or p['active'] == 0:
-        send_or_edit(chat_id, "❌ **এই Plan টি এখন Available নেই।**", None, msg_id)
-        return
-
-    row = get_user_row(user_id)
-    balance = row['balance'] if row else 0
-    gap = max(0, p['price'] - balance)
-    if gap == 0:
-        process_balance_payment(chat_id, user_id, plan_id, msg_id)
-        return
-
-    methods = get_active_methods()
-    msg = (
-        f"👛 **Balance + Deposit দিয়ে Plan Unlock করুন**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🗂️ Plan Price: `{p['price']}` TK\n"
-        f"👛 Your Balance: `{balance}` TK\n"
-        f"💰 Deposit Needed: `{gap}` TK\n\n"
-        f"নিচে থেকে একটি Payment Method বেছে `{gap}` TK পাঠান:"
-    )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for m in methods:
-        markup.add(mk_btn(f"💠 {m['name']}", callback_data=f"gapmethod_{plan_id}_{m['id']}", style=PRIMARY))
-    if not methods:
-        msg += "\n\n⚠️ **এখন কোনো Payment Method Active নেই। Admin এর সাথে যোগাযোগ করুন।**"
-    markup.add(mk_btn("🔙 Back", callback_data=f"payplan_{plan_id}", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def render_gap_method_detail(chat_id, user_id, plan_id, method_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-    p = cursor.fetchone()
-    cursor.execute("SELECT * FROM payment_methods WHERE id = ?", (method_id,))
-    m = cursor.fetchone()
-    conn.close()
-
-    if not p or not m:
-        send_or_edit(chat_id, "❌ **তথ্য পাওয়া যায়নি, আবার চেষ্টা করুন।**", None, msg_id)
-        return
-
-    row = get_user_row(user_id)
-    balance = row['balance'] if row else 0
-    gap = max(0, p['price'] - balance)
-
-    msg = (
-        f"💳 **Deposit ৳{gap} - {m['name']}**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📮 **Send To:** `{m['details']}`\n"
-        f"💰 **Amount to Send:** `{gap}` TK\n\n"
-        f"📲 Payment করার পর TrxID জমা দিন। Admin Accept করলেই Balance যোগ হয়ে Plan সাথে সাথে Activate হবে।"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🧾 I've Paid - Submit TrxID", callback_data=f"gapsubtrx_{plan_id}_{method_id}", style=SUCCESS))
-    markup.add(mk_btn("🔙 Back", callback_data=f"payplan_{plan_id}", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-# ==================== ADMIN: REFERRAL BONUS ====================
-def process_admin_setref(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        amount = int(message.text.strip())
-        if amount < 0:
-            raise ValueError
-    except Exception:
-        bot.reply_to(message, "❌ **সঠিক সংখ্যা লিখুন (0 বা তার বেশি)।**")
-        return
-    set_setting("referral_bonus_tk", amount)
-    bot.reply_to(message, f"✅ **প্রতি Referral-এ এখন `{amount}` TK দেওয়া হবে।**")
-
-# ==================== ADMIN: SUPPORT / OFFICIAL CHANNEL SETTINGS ====================
-def render_support_settings(chat_id, msg_id=None):
-    admin_uname = get_admin_support_username()
-    channel_link = get_official_channel_link()
-    msg = (
-        f"🛠️ **Support & Channel Settings**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📞 **Admin Support:** `{('@' + admin_uname) if admin_uname else 'সেট করা নেই'}`\n"
-        f"📢 **Official Channel:** `{channel_link or 'সেট করা নেই'}`"
-    )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(mk_btn("✏️ Set/Change Admin Support", callback_data="admin_setadminsupport", style=PRIMARY))
-    if admin_uname:
-        markup.add(mk_btn("🗑️ Remove Admin Support", callback_data="admin_removeadminsupport", style=DANGER))
-    markup.add(mk_btn("✏️ Set/Change Official Channel", callback_data="admin_setofficialchannel", style=PRIMARY))
-    if channel_link:
-        markup.add(mk_btn("🗑️ Remove Official Channel", callback_data="admin_removeofficialchannel", style=DANGER))
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def process_admin_setadminsupport(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    uname = message.text.strip().lstrip("@")
-    if not uname:
-        bot.reply_to(message, "❌ **সঠিক Username লিখুন।**")
-        return
-    set_setting("admin_support_username", uname)
-    bot.reply_to(message, f"✅ **Admin Support সেট করা হয়েছে:** @{uname}")
-
-def process_admin_setofficialchannel(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    link = message.text.strip()
-    if not link.startswith("http") and not link.startswith("t.me"):
-        bot.reply_to(message, "❌ **সঠিক Link লিখুন (https://t.me/... দিয়ে শুরু হতে হবে)।**")
-        return
-    if not link.startswith("http"):
-        link = "https://" + link
-    set_setting("official_channel_link", link)
-    bot.reply_to(message, f"✅ **Official Channel সেট করা হয়েছে:** {link}")
-
-# ==================== ADMIN: GLOBAL FREE PLAN SETTINGS ====================
-def render_free_plan_settings(chat_id, msg_id=None):
-    bots, days, hours, minutes = get_free_plan_config()
-    seconds = get_free_plan_seconds()
-    time_desc = "♾️ Unlimited (কোনো Time Limit নেই)" if seconds <= 0 else f"{days}d {hours}h {minutes}m"
-    enabled = is_free_plan_enabled()
-    status_desc = "🟢 ON (নতুন/ফ্রি ইউজাররা হোস্ট করতে পারবে)" if enabled else "🔴 OFF (ফ্রি ইউজাররা হোস্ট করতে পারবে না)"
-    msg = (
-        f"🆓 **Global Free Plan Settings**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"নতুন/ফ্রি ইউজাররা এই লিমিট অনুযায়ী Bot Host করতে পারবে। সময় শেষ হলে "
-        f"তাদের সব Bot অটোমেটিক বন্ধ হয়ে যাবে এবং Plan কেনার জন্য বলা হবে।\n\n"
-        f"⚙️ **Free Plan Status:** {status_desc}\n"
-        f"🤖 **Bot Limit:** `{bots}` Bot(s)\n"
-        f"⏳ **Hosting Time:** `{time_desc}`"
-    )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(mk_btn(
-        f"{'🔴 Turn Free Plan OFF' if enabled else '🟢 Turn Free Plan ON'}",
-        callback_data="admin_togglefreeplan", style=(DANGER if enabled else SUCCESS)
-    ))
-    markup.add(mk_btn("✏️ Set/Change Free Plan", callback_data="admin_setfreeplanconfig", style=PRIMARY))
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def process_admin_setfreeplanconfig(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        parts = message.text.strip().split("-")
-        if len(parts) != 4:
-            raise ValueError
-        bots, days, hours, minutes = (int(p) for p in parts)
-        if bots < 0 or days < 0 or hours < 0 or minutes < 0:
-            raise ValueError
-    except Exception:
-        bot.reply_to(
-            message,
-            "❌ **ভুল ফরম্যাট!** সঠিক ফরম্যাট: `bots-days-hours-minutes`\nউদাহরণ: `2-0-0-10` (২টি Bot, ১০ মিনিট হোস্টিং টাইম)"
-        )
-        return
-    set_free_plan_config(bots, days, hours, minutes)
-    seconds = days * 86400 + hours * 3600 + minutes * 60
-    time_desc = "Unlimited" if seconds <= 0 else f"{days}d {hours}h {minutes}m"
-    bot.reply_to(
-        message,
-        f"✅ **Global Free Plan Update করা হয়েছে।**\n🤖 Bot Limit: `{bots}` | ⏳ Time: `{time_desc}`\n\n"
-        f"⚠️ এটি শুধু নতুন ইউজার এবং এখন থেকে Free ইউজারদের Time Tracking-এ প্রযোজ্য হবে।"
-    )
-    render_free_plan_settings(message.chat.id)
-
-# ==================== ADMIN: FORCE-JOIN CHANNELS ====================
-def render_admin_forcechannels(chat_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM force_channels ORDER BY id ASC")
-    rows = cursor.fetchall()
-    conn.close()
-
-    msg = "📢 **Force-Join Channels**\n━━━━━━━━━━━━━━━━━━━\nইউজারকে বট ব্যবহার করার আগে এই চ্যানেল/লিংকগুলোতে Join করতে হবে।\n\n"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    if not rows:
-        msg += "কোনো চ্যানেল যোগ করা হয়নি।"
-    for ch in rows:
-        icon = "🟢" if ch['active'] == 1 else "🔴"
-        label = f"@{ch['username']}" if ch['username'] else (ch['link'] or 'Private Link')
-        verify_note = "" if _resolve_channel_verify_target(ch) else " (⚠️ Unverifiable, only shown)"
-        msg += f"{icon} `#{ch['id']}` — {label}{verify_note}\n"
-        markup.add(
-            mk_btn(f"{'Disable' if ch['active'] else 'Enable'} #{ch['id']}", callback_data=f"admin_toggleforcechannel_{ch['id']}", style=(DANGER if ch['active'] else SUCCESS)),
-            mk_btn(f"🗑️ Remove #{ch['id']}", callback_data=f"admin_delforcechannel_{ch['id']}", style=DANGER)
-        )
-    markup.add(mk_btn("➕ Add Channel/Link", callback_data="admin_addforcechannel", style=SUCCESS))
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-def _parse_channel_link(raw):
-    """Parses '@username', 'link' or 'link|chat_id' input. Returns (link, username_or_None, chat_id_or_None)."""
-    parts = raw.strip().split("|")
-    first = parts[0].strip()
-    chat_id = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
-
-    # ---- @username shortcut: admin can just type @channelusername ----
-    if first.startswith("@"):
-        uname = first[1:].strip().rstrip("/")
-        link = f"https://t.me/{uname}" if uname else first
-        username = uname or None
-        return link, username, chat_id
-
-    link = first
-    if not link.startswith("http"):
-        link = "https://" + link.lstrip("/")
-
-    username = None
-    try:
-        after = link.split("t.me/", 1)[1]
-        segment = after.split("?")[0].split("/")[0]
-        if segment and not segment.startswith("+") and segment.lower() not in ("joinchat", "addlist"):
-            username = segment
-    except Exception:
-        pass
-    return link, username, chat_id
-
-def process_admin_addforcechannel(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    raw = message.text.strip()
-    if not raw:
-        bot.reply_to(message, "❌ **সঠিক Link লিখুন।**")
-        return
-    link, username, chat_id = _parse_channel_link(raw)
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO force_channels (username, active, link, chat_id) VALUES (?, 1, ?, ?)",
-        (username, link, chat_id)
-    )
-    conn.commit()
-    conn.close()
-    note = "" if (username or chat_id) else "\n⚠️ **Username বা Chat ID পাওয়া যায়নি — এই চ্যানেলের Join শুধু বাটন হিসেবে দেখানো হবে, Verify করা যাবে না।**"
-    bot.reply_to(message, f"✅ **Force-Join চ্যানেল যোগ হয়েছে:** {link}{note}")
-
-def toggle_force_channel(ch_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT active FROM force_channels WHERE id = ?", (ch_id,))
-    row = cursor.fetchone()
-    if row:
-        cursor.execute("UPDATE force_channels SET active = ? WHERE id = ?", (0 if row['active'] else 1, ch_id))
-        conn.commit()
-    conn.close()
-
-def delete_force_channel(ch_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM force_channels WHERE id = ?", (ch_id,))
-    conn.commit()
-    conn.close()
-
-# ==================== ADMIN: PLANS ====================
-def render_admin_plans(chat_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM plans ORDER BY id ASC")
-    rows = cursor.fetchall()
-    conn.close()
-
-    msg = "🗂️ **Manage Plans**\n━━━━━━━━━━━━━━━━━━━\n"
-    markup = types.InlineKeyboardMarkup(row_width=3)
-    if not rows:
-        msg += "কোনো Plan তৈরি করা হয়নি।"
-    for p in rows:
-        icon = "🟢" if p['active'] == 1 else "🔴"
-        msg += f"{icon} `#{p['id']}` — {p['bots']} Bots / {p['days']} Days / {p['price']} TK\n"
-        markup.add(
-            mk_btn("✏️ Edit", callback_data=f"admin_editplan_{p['id']}", style=PRIMARY),
-            mk_btn(f"{'Disable' if p['active'] else 'Enable'}", callback_data=f"admin_planstatus_{p['id']}", style=(DANGER if p['active'] else SUCCESS)),
-            mk_btn("🗑️ Delete", callback_data=f"admin_delplan_{p['id']}", style=DANGER)
-        )
-    markup.add(mk_btn("➕ Add New Plan", callback_data="admin_addplan", style=SUCCESS))
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-def process_admin_addplan(message, plan_type="standard"):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        bots_s, days_s, price_s = message.text.strip().split("-")
-        bots, days, price = int(bots_s), int(days_s), int(price_s)
-    except Exception:
-        bot.reply_to(message, "❌ **ভুল ফরম্যাট!** সঠিক ফরম্যাট: `bots-days-price` যেমন `4-30-100`")
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO plans (bots, days, price, active, plan_type) VALUES (?, ?, ?, 1, ?)",
-        (bots, days, price, plan_type)
-    )
-    conn.commit()
-    conn.close()
-    bot.reply_to(message, f"✅ **নতুন Plan যোগ হয়েছে:** {bots} Bots / {days} Days / {price} TK")
-
-def process_admin_editplan(message, plan_id):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        bots_s, days_s, price_s = message.text.strip().split("-")
-        bots, days, price = int(bots_s), int(days_s), int(price_s)
-    except Exception:
-        bot.reply_to(message, "❌ **ভুল ফরম্যাট!** সঠিক ফরম্যাট: `bots-days-price` যেমন `4-30-100`")
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE plans SET bots = ?, days = ?, price = ? WHERE id = ?", (bots, days, price, plan_id))
-    conn.commit()
-    conn.close()
-    bot.reply_to(message, f"✅ **Plan `#{plan_id}` আপডেট হয়েছে:** {bots} Bots / {days} Days / {price} TK")
-
-def toggle_plan_status(plan_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT active FROM plans WHERE id = ?", (plan_id,))
-    row = cursor.fetchone()
-    if row:
-        cursor.execute("UPDATE plans SET active = ? WHERE id = ?", (0 if row['active'] else 1, plan_id))
-        conn.commit()
-    conn.close()
-
-def delete_plan(plan_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM plans WHERE id = ?", (plan_id,))
-    conn.commit()
-    conn.close()
-
-# ==================== ADMIN: PAYMENT METHODS ====================
-def render_admin_methods(chat_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM payment_methods ORDER BY id ASC")
-    rows = cursor.fetchall()
-    conn.close()
-
-    msg = "💳 **Manage Payment Methods**\n━━━━━━━━━━━━━━━━━━━\n"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    if not rows:
-        msg += "কোনো Payment Method যোগ করা হয়নি।"
-    for m in rows:
-        icon = "🟢" if m['active'] == 1 else "🔴"
-        msg += f"{icon} `#{m['id']}` — **{m['name']}**: `{m['details']}`\n"
-        markup.add(
-            mk_btn(f"{'Disable' if m['active'] else 'Enable'} #{m['id']}", callback_data=f"admin_methodstatus_{m['id']}", style=(DANGER if m['active'] else SUCCESS)),
-            mk_btn(f"🗑️ Delete #{m['id']}", callback_data=f"admin_delmethod_{m['id']}", style=DANGER)
-        )
-    markup.add(mk_btn("➕ Add New Method", callback_data="admin_addmethod", style=SUCCESS))
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-def process_admin_addmethod(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        name, details = message.text.strip().split("-", 1)
-        name, details = name.strip(), details.strip()
-    except Exception:
-        bot.reply_to(message, "❌ **ভুল ফরম্যাট!** সঠিক ফরম্যাট: `Name-Details` যেমন `bKash-017XXXXXXXX`")
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO payment_methods (name, details, active) VALUES (?, ?, 1)", (name, details))
-    conn.commit()
-    conn.close()
-    bot.reply_to(message, f"✅ **নতুন Payment Method যোগ হয়েছে:** {name} — {details}")
-
-def toggle_method_status(method_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT active FROM payment_methods WHERE id = ?", (method_id,))
-    row = cursor.fetchone()
-    if row:
-        cursor.execute("UPDATE payment_methods SET active = ? WHERE id = ?", (0 if row['active'] else 1, method_id))
-        conn.commit()
-    conn.close()
-
-def delete_method(method_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM payment_methods WHERE id = ?", (method_id,))
-    conn.commit()
-    conn.close()
-
-# ==================== ADMIN PANEL / PAYMENT REQUESTS ====================
-def render_admin_panel(chat_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as u FROM users")
-    u_cnt = cursor.fetchone()['u']
-    cursor.execute("SELECT COUNT(*) as p FROM users WHERE is_prime = 1")
-    p_cnt = cursor.fetchone()['p']
-    cursor.execute("SELECT COUNT(*) as b FROM hosted_bots")
-    b_cnt = cursor.fetchone()['b']
-    cursor.execute("SELECT COUNT(*) as pend FROM payment_requests WHERE status = 'pending'")
-    pend_cnt = cursor.fetchone()['pend']
-    cursor.execute("SELECT COALESCE(SUM(amount),0) as rev FROM payment_requests WHERE status = 'accepted'")
-    revenue = cursor.fetchone()['rev']
-    cursor.execute("SELECT COUNT(*) as banned FROM users WHERE banned = 1")
-    banned_cnt = cursor.fetchone()['banned']
-    conn.close()
-
-    msg = (
-        f"⚙️ **ADMIN PANEL**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"👥 Users: `{u_cnt}` | 💎 Prime: `{p_cnt}` | 🚫 Banned: `{banned_cnt}`\n"
-        f"🤖 Bots: `{b_cnt}`\n"
-        f"🧾 Pending Payments: `{pend_cnt}`\n"
-        f"💵 Total Revenue: `{revenue}` TK\n"
-        f"👥 Referral Bonus: `{get_referral_bonus_tk()}` TK / referral"
-    )
-    send_or_edit(chat_id, msg, admin_panel_keyboard(), msg_id)
-
-def render_server_stats(chat_id, msg_id=None):
-    cpu = psutil.cpu_percent()
-    ram = psutil.virtual_memory()
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as total FROM hosted_bots")
-    total_bots = cursor.fetchone()['total']
-    cursor.execute("SELECT COUNT(*) as running FROM hosted_bots WHERE status='running'")
-    running_bots = cursor.fetchone()['running']
-    conn.close()
-
-    msg = (
-        f"🖥️ **Server Real-time Status**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🧠 **CPU:** `{cpu}%` | 💾 **RAM:** `{ram.percent}%`\n"
-        f"🤖 **Total Bots:** `{total_bots}`\n"
-        f"🟢 **Running Bots:** `{running_bots}`"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🔄 Refresh Status", callback_data="server_stats", style=PRIMARY))
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def render_pending_trx(chat_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM payment_requests WHERE status = 'pending' ORDER BY id DESC LIMIT 10")
-    rows = cursor.fetchall()
-    conn.close()
-
-    if not rows:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-        send_or_edit(chat_id, "✅ **কোনো Pending Payment নেই।**", markup, msg_id)
-        return
-
-    msg = f"🧾 **Pending Payments ({len(rows)}):**\n━━━━━━━━━━━━━━━━━━━\n"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    for r in rows:
-        type_label = {"plan": "🗂️ Plan Purchase", "plan_gap": "👛 Balance Top-up + Plan", "deposit": "💰 Wallet Deposit"}.get(r['req_type'], r['req_type'])
-        plan_line = f"🗂️ Plan `#{r['plan_id']}`\n" if r['plan_id'] else ""
-        msg += (
-            f"🆔 Req `{r['id']}` | 👤 User `{r['user_id']}`\n"
-            f"{type_label}\n"
-            f"{plan_line}"
-            f"💰 {r['amount']} TK | 💳 {r['method']}\n"
-            f"TrxID: `{r['trx_id']}`\n"
-            f"🕒 {r['created_at']}\n\n"
-        )
-        markup.add(
-            mk_btn(f"✅ Accept #{r['id']}", callback_data=f"trxaccept_{r['id']}", style=SUCCESS),
-            mk_btn(f"❌ Reject #{r['id']}", callback_data=f"trxreject_{r['id']}", style=DANGER)
-        )
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-def decide_trx(chat_id, msg_id, req_id, decision):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM payment_requests WHERE id = ?", (req_id,))
-    r = cursor.fetchone()
-
-    if not r or r['status'] != 'pending':
-        conn.close()
-        render_pending_trx(chat_id, msg_id)
-        return
-
-    plan = None
-    if r['plan_id']:
-        cursor.execute("SELECT * FROM plans WHERE id = ?", (r['plan_id'],))
-        plan = cursor.fetchone()
-
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cursor.execute("UPDATE payment_requests SET status = ?, decided_at = ? WHERE id = ?", (decision, now_str, req_id))
-    conn.commit()
-    conn.close()
-
-    if decision == "accepted":
-        req_type = r['req_type']
-        if req_type == 'plan' and plan:
-            add_prime_days(r['user_id'], plan['days'])
-            new_limit = add_bot_limit(r['user_id'], plan['bots'])
-            try:
-                bot.send_message(
-                    r['user_id'],
-                    f"✅ **আপনার Payment (TrxID: `{r['trx_id']}`) Accept হয়েছে!**\n"
-                    f"👑 +{plan['bots']} Bots / +{plan['days']} Days যোগ হয়েছে।\n"
-                    f"🤖 নতুন Total Bot Limit: `{new_limit}`",
-                    parse_mode="Markdown"
-                )
-            except Exception:
-                pass
-
-        elif req_type == 'deposit':
-            new_bal = adjust_balance(r['user_id'], r['amount'])
-            try:
-                bot.send_message(
-                    r['user_id'],
-                    f"✅ **আপনার Deposit (TrxID: `{r['trx_id']}`) Accept হয়েছে!**\n"
-                    f"👛 `{r['amount']}` TK যোগ হয়েছে। নতুন Balance: `{new_bal}` TK",
-                    parse_mode="Markdown"
-                )
-            except Exception:
-                pass
-
-        elif req_type == 'plan_gap' and plan:
-            new_bal = adjust_balance(r['user_id'], r['amount'])
-            if new_bal >= plan['price']:
-                adjust_balance(r['user_id'], -plan['price'])
-                add_prime_days(r['user_id'], plan['days'])
-                new_limit = add_bot_limit(r['user_id'], plan['bots'])
-                try:
-                    bot.send_message(
-                        r['user_id'],
-                        f"✅ **Deposit Accept হয়েছে এবং Plan Activate হয়েছে!**\n"
-                        f"👑 +{plan['bots']} Bots / +{plan['days']} Days যোগ হয়েছে।\n"
-                        f"🤖 নতুন Total Bot Limit: `{new_limit}`",
-                        parse_mode="Markdown"
-                    )
-                except Exception:
-                    pass
-            else:
-                try:
-                    bot.send_message(
-                        r['user_id'],
-                        f"✅ **আপনার Deposit (TrxID: `{r['trx_id']}`) Accept হয়েছে!**\n"
-                        f"👛 নতুন Balance: `{new_bal}` TK। Plan কিনতে আবার চেষ্টা করুন।",
-                        parse_mode="Markdown"
-                    )
-                except Exception:
-                    pass
-
-    elif decision == "rejected":
-        try:
-            bot.send_message(
-                r['user_id'],
-                f"❌ **আপনার Request (TrxID: `{r['trx_id']}`) Reject হয়েছে।**\n"
-                f"সঠিক তথ্য দিয়ে আবার চেষ্টা করুন অথবা Admin এর সাথে যোগাযোগ করুন।",
-                parse_mode="Markdown"
+exec(
+    marshal.loads(
+        zlib.decompress(
+            base64.b64decode(
+                "".join(_DATA)
             )
-        except Exception:
-            pass
-
-    render_pending_trx(chat_id, msg_id)
-
-def render_trx_history(chat_id, msg_id, page=0):
-    limit = 10
-    offset = page * limit
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM payment_requests WHERE status != 'pending' ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
-    rows = cursor.fetchall()
-    conn.close()
-
-    if not rows and page == 0:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-        send_or_edit(chat_id, "📜 **কোনো Payment History নেই।**", markup, msg_id)
-        return
-
-    msg = f"📜 **Payment History (page {page+1}):**\n━━━━━━━━━━━━━━━━━━━\n"
-    for r in rows:
-        icon = "✅" if r['status'] == 'accepted' else "❌"
-        msg += f"{icon} Req `{r['id']}` | User `{r['user_id']}` | {r['req_type']} | {r['method']} | {r['amount']} TK\n"
-
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    nav = []
-    if page > 0:
-        nav.append(mk_btn("⬅️ Prev", callback_data=f"admin_trx_history_{page-1}", style=PRIMARY))
-    if len(rows) == limit:
-        nav.append(mk_btn("Next ➡️", callback_data=f"admin_trx_history_{page+1}", style=PRIMARY))
-    if nav:
-        markup.add(*nav)
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-def render_deposit_history(chat_id, msg_id, page=0):
-    limit = 10
-    offset = page * limit
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT * FROM payment_requests WHERE req_type = 'deposit' ORDER BY id DESC LIMIT ? OFFSET ?",
-        (limit, offset)
-    )
-    rows = cursor.fetchall()
-    conn.close()
-
-    if not rows and page == 0:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-        send_or_edit(chat_id, "💰 **কোনো Deposit History নেই।**", markup, msg_id)
-        return
-
-    msg = f"💰 **Deposit History (page {page+1}):**\n━━━━━━━━━━━━━━━━━━━\n"
-    for r in rows:
-        icon = {"accepted": "✅", "rejected": "❌", "pending": "⏳"}.get(r['status'], "•")
-        u = get_user_row(r['user_id'])
-        uname = f"@{md_escape(u['username'])}" if (u and u['username']) else "no-username"
-        when = r['decided_at'] or r['created_at'] or ""
-        msg += (
-            f"{icon} Req `{r['id']}` | 👤 `{r['user_id']}` ({uname})\n"
-            f"   💵 `{r['amount']}` TK | {md_escape(r['method'])} | {r['status']}"
-            f"{(' | ' + when) if when else ''}\n"
         )
-
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    nav = []
-    if page > 0:
-        nav.append(mk_btn("⬅️ Prev", callback_data=f"admin_deposit_history_{page-1}", style=PRIMARY))
-    if len(rows) == limit:
-        nav.append(mk_btn("Next ➡️", callback_data=f"admin_deposit_history_{page+1}", style=PRIMARY))
-    if nav:
-        markup.add(*nav)
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-# ==================== ADMIN: USERS ====================
-def render_all_users(chat_id, msg_id, page=0):
-    limit = 10
-    offset = page * limit
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM users ORDER BY user_id DESC LIMIT ? OFFSET ?", (limit, offset))
-    rows = cursor.fetchall()
-    cursor.execute("SELECT * FROM hosted_bots")
-    all_bot_rows = cursor.fetchall()
-    conn.close()
-
-    running_total = sum(1 for r in all_bot_rows if _bot_is_running_row(r))
-
-    msg = (
-        f"👥 **All Users (page {page+1}):**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🟢 **Total Bots Running Right Now:** `{running_total}`\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"নিচের লিস্ট থেকে একজন ইউজার Select করুন, অথবা Search করুন।"
     )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(mk_btn("🔍 Search User", callback_data="admin_search_user", style=SUCCESS))
-    for r in rows:
-        badge = "👑" if r['is_prime'] else "🆓"
-        ban_icon = "🚫" if r['banned'] else ""
-        name = r['first_name'] or "Unknown"
-        uname_tag = f" @{r['username']}" if r['username'] else ""
-        markup.add(mk_btn(
-            f"{badge}{ban_icon} {name}{uname_tag} | {r['user_id']}", callback_data=f"admin_user_{r['user_id']}", style=PRIMARY
-        ))
-
-    if not rows:
-        msg += "\n\nকোনো ইউজার নেই।"
-
-    nav = []
-    if page > 0:
-        nav.append(mk_btn("⬅️ Prev", callback_data=f"admin_users_{page-1}", style=PRIMARY))
-    if len(rows) == limit:
-        nav.append(mk_btn("Next ➡️", callback_data=f"admin_users_{page+1}", style=PRIMARY))
-    if nav:
-        markup.add(*nav)
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-def process_admin_search_user(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    ADMIN_SEARCH_STATE.pop(message.from_user.id, None)
-    query = (message.text or "").strip().lstrip("@")
-    chat_id = message.chat.id
-
-    if not query:
-        bot.reply_to(message, "❌ **কিছু লেখেননি। আবার চেষ্টা করুন।**")
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    target_row = None
-    if query.isdigit():
-        cursor.execute("SELECT * FROM users WHERE user_id = ?", (int(query),))
-        target_row = cursor.fetchone()
-    if not target_row:
-        cursor.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (query,))
-        target_row = cursor.fetchone()
-    if not target_row:
-        cursor.execute("SELECT * FROM users WHERE LOWER(username) LIKE LOWER(?) LIMIT 1", (f"%{query}%",))
-        target_row = cursor.fetchone()
-    conn.close()
-
-    if not target_row:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Back to Users", callback_data="admin_users_0", style=PRIMARY))
-        bot.send_message(chat_id, f"❌ **`{query}` নামে/আইডিতে কোনো User পাওয়া যায়নি।**", reply_markup=markup, parse_mode="Markdown")
-        return
-
-    render_user_detail(chat_id, target_row['user_id'])
-
-def render_user_detail(chat_id, target_id, msg_id=None):
-    row = get_user_row(target_id)
-    if not row:
-        send_or_edit(chat_id, "❌ **ইউজার পাওয়া যায়নি।**", None, msg_id)
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as c FROM hosted_bots WHERE user_id = ? AND deleted_by_user = 0", (target_id,))
-    bot_count = cursor.fetchone()['c']
-    cursor.execute("SELECT COUNT(*) as c FROM hosted_bots WHERE user_id = ? AND deleted_by_user = 1", (target_id,))
-    archived_count = cursor.fetchone()['c']
-    conn.close()
-
-    is_prime = is_prime_user(target_id)
-    status = "👑 Prime VIP" if is_prime else "🆓 Free User"
-    ban_status = "🚫 Banned" if row['banned'] else "✅ Active"
-    free_time_line = ""
-    if not is_prime:
-        free_time_line = f"\n⏰ **Free Time বাকি:** `{free_time_remaining_text(target_id)}`"
-
-    username_line = f"🔗 **Username:** @{md_escape(row['username'])}\n" if row['username'] else "🔗 **Username:** `Not set`\n"
-    msg = (
-        f"👤 **User Detail**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🏷️ **Name:** `{md_escape(row['first_name']) or 'Unknown'}`\n"
-        f"🆔 **User ID:** `{target_id}`\n"
-        f"{username_line}"
-        f"💎 **Status:** {status}\n"
-        f"🤖 **Bot Limit:** `{row['bot_limit']}` | **Hosted:** `{bot_count}` | **Archived (user-deleted):** `{archived_count}`\n"
-        f"⏳ **Expire:** `{row['prime_expire'] or 'N/A'}`{free_time_line}\n"
-        f"👛 **Balance:** `{row['balance']}` TK\n"
-        f"🚦 **Account:** {ban_status}"
-    )
-
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    if row['banned']:
-        markup.add(mk_btn("✅ Unban User", callback_data=f"admin_unban_{target_id}", style=SUCCESS))
-    else:
-        markup.add(mk_btn("🚫 Ban User", callback_data=f"admin_ban_{target_id}", style=DANGER))
-    markup.add(
-        mk_btn("💰 Add Balance", callback_data=f"admin_addbal_{target_id}", style=SUCCESS),
-        mk_btn("💸 Cut Balance", callback_data=f"admin_cutbal_{target_id}", style=DANGER)
-    )
-    markup.add(
-        mk_btn("🎁 Give Custom Plan", callback_data=f"admin_giveplan_{target_id}", style=SUCCESS),
-        mk_btn("✏️ Edit Plan", callback_data=f"admin_edituserplan_{target_id}", style=PRIMARY)
-    )
-    markup.add(mk_btn("🗑️ Remove Plan", callback_data=f"admin_removeuserplan_{target_id}", style=DANGER))
-    markup.add(mk_btn("📦 Download All Files (.zip) + Bot List", callback_data=f"admin_userzip_{target_id}", style=PRIMARY))
-    markup.add(mk_btn("💬 Chat with User", callback_data=f"admin_chat_{target_id}", style=SUCCESS))
-    markup.add(mk_btn("🔙 Back to Users", callback_data="admin_users_0", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def start_admin_chat(admin_chat_id, target_id):
-    row = get_user_row(target_id)
-    if not row:
-        bot.send_message(admin_chat_id, "❌ **ইউজার পাওয়া যায়নি।**")
-        return
-    uname = f"@{md_escape(row['username'])}" if row['username'] else "no-username"
-    ADMIN_CHAT_TARGET[ADMIN_ID] = target_id
-    USER_IN_ADMIN_CHAT.add(target_id)
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🔴 End Chat", callback_data="admin_chat_end", style=DANGER))
-    m = bot.send_message(
-        admin_chat_id,
-        f"💬 **Live Chat শুরু হয়েছে User `{target_id}` ({uname}) এর সাথে।**\n"
-        f"যা কিছু লিখবেন তা সরাসরি User কে পাঠানো হবে, এবং User এর Reply এখানে আসবে।\n"
-        f"চ্যাট বন্ধ করতে নিচের বাটনে চাপুন বা /endchat লিখুন।",
-        reply_markup=markup
-    )
-    bot.register_next_step_handler(m, process_admin_chat_message)
-    try:
-        bot.send_message(target_id, "💬 **Admin আপনার সাথে চ্যাট শুরু করেছেন। রিপ্লাই দিতে পারেন।**")
-    except Exception:
-        pass
-
-def end_admin_chat(admin_chat_id):
-    target_id = ADMIN_CHAT_TARGET.pop(ADMIN_ID, None)
-    if target_id is not None:
-        USER_IN_ADMIN_CHAT.discard(target_id)
-    bot.send_message(admin_chat_id, "🔴 **Chat বন্ধ করা হয়েছে।**")
-
-def process_admin_chat_message(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    target_id = ADMIN_CHAT_TARGET.get(ADMIN_ID)
-    if target_id is None:
-        return  # chat already ended
-    text = (message.text or "").strip()
-    if text == "/endchat":
-        end_admin_chat(message.chat.id)
-        return
-    try:
-        bot.copy_message(target_id, message.chat.id, message.message_id)
-    except Exception:
-        bot.send_message(message.chat.id, "❌ **Message পাঠানো যায়নি (হয়তো User Bot Block করেছে)।**")
-        return
-    # keep the chat session alive for the next message
-    m = bot.send_message(message.chat.id, "✅ পাঠানো হয়েছে। পরবর্তী মেসেজ লিখুন (বন্ধ করতে /endchat)।")
-    bot.register_next_step_handler(m, process_admin_chat_message)
-
-def process_admin_addbal(message, target_id):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        amount = int(message.text.strip())
-    except Exception:
-        bot.reply_to(message, "❌ **শুধু সংখ্যা লিখুন।**")
-        return
-    new_bal = adjust_balance(target_id, amount)
-    bot.reply_to(message, f"✅ **User `{target_id}` এর Balance-এ `{amount}` TK যোগ হয়েছে। নতুন Balance: `{new_bal}` TK**")
-    try:
-        bot.send_message(target_id, f"💰 **আপনার Wallet-এ `{amount}` TK যোগ করা হয়েছে (Admin কর্তৃক)।**")
-    except Exception:
-        pass
-
-def process_admin_cutbal(message, target_id):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        amount = int(message.text.strip())
-    except Exception:
-        bot.reply_to(message, "❌ **শুধু সংখ্যা লিখুন।**")
-        return
-    new_bal = adjust_balance(target_id, -amount)
-    bot.reply_to(message, f"✅ **User `{target_id}` এর Balance থেকে `{amount}` TK কাটা হয়েছে। নতুন Balance: `{new_bal}` TK**")
-    try:
-        bot.send_message(target_id, f"💸 **আপনার Wallet থেকে `{amount}` TK কাটা হয়েছে (Admin কর্তৃক)।**")
-    except Exception:
-        pass
-
-def process_admin_giveplan(message, target_id):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        bots_s, days_s = message.text.strip().split("-")
-        bots, days = int(bots_s), int(days_s)
-        if bots < 0 or days < 0:
-            raise ValueError
-    except Exception:
-        bot.reply_to(message, "❌ **ভুল ফরম্যাট!** সঠিক ফরম্যাট: `bots-days` যেমন `5-30`")
-        return
-    new_limit = give_custom_plan(target_id, bots, days)
-    bot.reply_to(
-        message,
-        f"✅ **User `{target_id}` কে Custom Plan দেওয়া হয়েছে।**\n🤖 নতুন Bot Limit: `{new_limit}` | ➕ `{days}` দিন যোগ হয়েছে।"
-    )
-    try:
-        bot.send_message(target_id, f"🎁 **Admin আপনাকে একটি Custom Plan দিয়েছেন:**\n🤖 +{bots} Bots | ⏳ +{days} Days")
-    except Exception:
-        pass
-    render_user_detail(message.chat.id, target_id)
-
-def process_admin_edituserplan(message, target_id):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        bots_s, days_s = message.text.strip().split("-")
-        bots, days = int(bots_s), int(days_s)
-        if bots < 0 or days < 0:
-            raise ValueError
-    except Exception:
-        bot.reply_to(message, "❌ **ভুল ফরম্যাট!** সঠিক ফরম্যাট: `bots-days` যেমন `5-30`")
-        return
-    edit_user_plan(target_id, bots, days)
-    bot.reply_to(
-        message,
-        f"✅ **User `{target_id}` এর Plan Edit করা হয়েছে।**\n🤖 Bot Limit: `{bots}` | ⏳ Days: `{days}` (সম্পূর্ণ Overwrite হয়েছে)"
-    )
-    try:
-        bot.send_message(target_id, f"✏️ **Admin আপনার Plan Update করেছেন:**\n🤖 Bot Limit: {bots} | ⏳ {days} Days")
-    except Exception:
-        pass
-    render_user_detail(message.chat.id, target_id)
-
-# ==================== ADMIN: ALL BOTS (3 CATEGORIES) ====================
-def _bot_is_running_row(r):
-    """A bot only counts as 'running' if it's not soft-deleted by the user
-    and its process is actually alive."""
-    return r['deleted_by_user'] == 0 and r['status'] == 'running' and r['pid'] and psutil.pid_exists(r['pid'])
-
-def _split_bots_by_category(rows, category):
-    """Splits full hosted_bots rows into the 3 admin categories:
-    running / stopped / deleted. 'deleted' = soft-deleted by the user
-    (deleted_by_user=1) — the file itself is NEVER removed from disk/DB
-    when a user deletes it, so it always stays visible & downloadable here."""
-    if category == "running":
-        return [r for r in rows if _bot_is_running_row(r)], "🟢 Running Bots"
-    elif category == "deleted":
-        return [r for r in rows if r['deleted_by_user'] == 1], "🗑️ Deleted Bots (saved for Admin)"
-    else:
-        category = "stopped"
-        return [r for r in rows if r['deleted_by_user'] == 0 and not _bot_is_running_row(r)], "🔴 Stopped Bots"
-
-def render_bots_category_menu(chat_id, msg_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots")
-    rows = cursor.fetchall()
-    conn.close()
-
-    running = sum(1 for r in rows if _bot_is_running_row(r))
-    deleted = sum(1 for r in rows if r['deleted_by_user'] == 1)
-    stopped = len(rows) - running - deleted
-
-    msg = (
-        f"🤖 **All Hosted Bots**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"ইউজারের সব ফাইল (Running/Stopped/Deleted) সবসময় Admin Panel এ Save থাকে — "
-        f"ইউজার Delete করলেও ফাইল মুছে যায় না, শুধু তার লিস্ট থেকে সরে যায়।\n\n"
-        f"একটি Category বেছে নিন:"
-    )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(mk_btn(f"🟢 Running ({running})", callback_data="admin_botscat_running_0", style=SUCCESS))
-    markup.add(mk_btn(f"🔴 Stopped ({stopped})", callback_data="admin_botscat_stopped_0", style=PRIMARY))
-    markup.add(mk_btn(f"🗑️ Deleted ({deleted})", callback_data="admin_botscat_deleted_0", style=DANGER))
-    markup.add(mk_btn("🔙 Admin Panel", callback_data="admin_panel", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def render_all_bots(chat_id, msg_id, category, page=0):
-    limit = 10
-    offset = page * limit
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT hosted_bots.*, users.first_name as owner_name, users.username as owner_username
-        FROM hosted_bots LEFT JOIN users ON hosted_bots.user_id = users.user_id
-        ORDER BY hosted_bots.id DESC
-    """)
-    all_rows = cursor.fetchall()
-    conn.close()
-
-    filtered, title = _split_bots_by_category(all_rows, category)
-    if category not in ("running", "deleted"):
-        category = "stopped"
-    rows = filtered[offset:offset + limit]
-
-    msg = f"{title} (page {page+1}):\n━━━━━━━━━━━━━━━━━━━\nনিচের লিস্ট থেকে একটি Bot Select করুন।"
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for r in rows:
-        if r['deleted_by_user'] == 1:
-            icon = "🗑️"
-        elif r['upload_status'] == 'pending':
-            icon = "⏳"
-        elif r['locked'] == 1:
-            icon = "🔒"
-        elif _bot_is_running_row(r):
-            icon = "🟢"
-        else:
-            icon = "🔴"
-        owner = r['owner_name'] or "Unknown"
-        owner_uname = f" @{r['owner_username']}" if r['owner_username'] else ""
-        markup.add(mk_btn(
-            f"{icon} {r['filename']} — {owner}{owner_uname} (`{r['user_id']}`)", callback_data=f"admin_botview_{r['id']}", style=PRIMARY
-        ))
-
-    if not rows:
-        msg += "\n\nকোনো Bot নেই।"
-
-    nav = []
-    if page > 0:
-        nav.append(mk_btn("⬅️ Prev", callback_data=f"admin_botscat_{category}_{page-1}", style=PRIMARY))
-    if offset + limit < len(filtered):
-        nav.append(mk_btn("Next ➡️", callback_data=f"admin_botscat_{category}_{page+1}", style=PRIMARY))
-    if nav:
-        markup.add(*nav)
-
-    if filtered:
-        markup.add(mk_btn("📦 Download This Category (.zip)", callback_data=f"admin_catzip_{category}", style=SUCCESS))
-    markup.add(mk_btn("🔙 Categories", callback_data="admin_bots_menu", style=PRIMARY))
-    send_or_edit(chat_id, msg[:4000], markup, msg_id)
-
-def send_category_zip_to_admin(chat_id, category):
-    """Zips every file currently in the given category (running/stopped/
-    deleted), across ALL users, and sends it to the admin as one document."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots")
-    all_rows = cursor.fetchall()
-    conn.close()
-
-    rows, _ = _split_bots_by_category(all_rows, category)
-    rows = [r for r in rows if r['filepath'] and os.path.exists(r['filepath'])]
-
-    if not rows:
-        bot.send_message(chat_id, "❌ **এই Category তে Download করার মতো কোনো File নেই।**", parse_mode="Markdown")
-        return
-
-    tmp_zip = os.path.join(ARCHIVE_DIR, f"admin_{category}_{int(time.time())}.zip")
-    try:
-        with zipfile.ZipFile(tmp_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for r in rows:
-                zf.write(r['filepath'], arcname=f"{r['user_id']}/{os.path.basename(r['filepath'])}")
-                if r['logpath'] and os.path.exists(r['logpath']):
-                    zf.write(r['logpath'], arcname=f"{r['user_id']}/{os.path.basename(r['logpath'])}")
-        with open(tmp_zip, 'rb') as f:
-            bot.send_document(
-                chat_id, f,
-                caption=f"📦 **{category.title()} Bots — {len(rows)} File(s)**",
-                parse_mode="Markdown"
-            )
-    except Exception as e:
-        bot.send_message(chat_id, f"❌ Error: `{str(e)}`")
-    finally:
-        try:
-            os.remove(tmp_zip)
-        except Exception:
-            pass
-
-def render_admin_bot_detail(chat_id, bot_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT hosted_bots.*, users.first_name as owner_name, users.username as owner_username
-        FROM hosted_bots LEFT JOIN users ON hosted_bots.user_id = users.user_id
-        WHERE hosted_bots.id = ?
-    """, (bot_id,))
-    b = cursor.fetchone()
-    conn.close()
-
-    if not b:
-        send_or_edit(chat_id, "❌ **Bot পাওয়া যায়নি।**", None, msg_id)
-        return
-
-    is_running = b['status'] == 'running' and b['pid'] and psutil.pid_exists(b['pid'])
-    is_deleted = b['deleted_by_user'] == 1
-    if is_deleted:
-        status_icon = "🗑️ Deleted by User (file saved for Admin)"
-    elif b['upload_status'] == 'pending':
-        status_icon = "⏳ Pending Approval"
-    elif b['locked']:
-        status_icon = "🔒 Locked by Admin"
-    else:
-        status_icon = "🟢 Running" if is_running else "🔴 Stopped"
-
-    owner_uname_line = f" (@{md_escape(b['owner_username'])})" if b['owner_username'] else ""
-    msg = (
-        f"🤖 **Bot Detail (Admin View)**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📄 **File:** `{b['filename']}`\n"
-        f"👤 **Owner:** `{md_escape(b['owner_name']) or 'Unknown'}`{owner_uname_line} (`{b['user_id']}`)\n"
-        f"📊 **Status:** {status_icon}\n"
-        f"🆔 **PID:** `{b['pid'] if is_running else 'N/A'}`"
-    )
-
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    # Admin can Start/Stop any bot regardless of category — same as before
-    if is_running:
-        markup.add(mk_btn("🛑 Stop Bot", callback_data=f"admin_botstop_{b['id']}", style=DANGER))
-    else:
-        markup.add(mk_btn("▶️ Start Bot", callback_data=f"admin_botstart_{b['id']}", style=SUCCESS))
-
-    if b['locked']:
-        markup.add(mk_btn("🔓 Unlock Bot", callback_data=f"admin_botunlock_{b['id']}", style=SUCCESS))
-    else:
-        markup.add(mk_btn("🔒 Lock & Force Off", callback_data=f"admin_botlock_{b['id']}", style=DANGER))
-
-    markup.add(
-        mk_btn("📄 Download File", callback_data=f"admin_botfile_{b['id']}", style=PRIMARY),
-        mk_btn("📜 View Logs", callback_data=f"admin_botlogs_{b['id']}", style=PRIMARY)
-    )
-    markup.add(mk_btn("♻️ Rewrite File (Replace)", callback_data=f"admin_rewrite_{b['id']}", style=DANGER))
-
-    if is_deleted:
-        markup.add(mk_btn("♻️ Restore to User", callback_data=f"admin_botrestore_{b['id']}", style=SUCCESS))
-
-    markup.add(mk_btn("🗑️ Permanently Delete", callback_data=f"admin_botdel_{b['id']}", style=DANGER))
-    markup.add(mk_btn("🔙 Back to All Bots", callback_data="admin_bots_menu", style=PRIMARY))
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def admin_restore_bot(bot_id):
-    """Undo a user's soft-delete: makes the bot visible in the user's
-    'My Hosted Bots' list again. The file was never removed, so nothing
-    else needs to change."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    cursor.execute("UPDATE hosted_bots SET deleted_by_user = 0 WHERE id = ?", (bot_id,))
-    conn.commit()
-    conn.close()
-    if b:
-        try:
-            bot.send_message(
-                b['user_id'],
-                f"♻️ **আপনার Bot `{b['filename']}` Admin কর্তৃক পুনরায় ফিরিয়ে আনা হয়েছে। "
-                f"এখন এটি আবার আপনার 'My Hosted Bots' লিস্টে দেখা যাবে।**"
-            )
-        except Exception:
-            pass
-
-def admin_lock_bot(bot_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    if b and b['pid'] and psutil.pid_exists(b['pid']):
-        try:
-            psutil.Process(b['pid']).kill()
-        except Exception:
-            pass
-    cursor.execute("UPDATE hosted_bots SET status = 'stopped', pid = NULL, locked = 1 WHERE id = ?", (bot_id,))
-    conn.commit()
-    conn.close()
-    if b:
-        try:
-            bot.send_message(b['user_id'], f"🔒 **আপনার Bot `{b['filename']}` Admin কর্তৃক Lock করা হয়েছে এবং বন্ধ করা হয়েছে।**")
-        except Exception:
-            pass
-
-def admin_unlock_bot(bot_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    cursor.execute("UPDATE hosted_bots SET locked = 0 WHERE id = ?", (bot_id,))
-    conn.commit()
-    conn.close()
-    if b:
-        try:
-            bot.send_message(b['user_id'], f"🔓 **আপনার Bot `{b['filename']}` Unlock করা হয়েছে। এখন আপনি এটি Start করতে পারবেন।**")
-        except Exception:
-            pass
-
-def render_user_bots_list(chat_id, target_id):
-    """Sends a follow-up list of a user's hosted bots, with per-bot status
-    (running / stopped / locked / pending) and a button to download each
-    file individually — shown right below the 'Download All (.zip)' result."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE user_id = ? ORDER BY id DESC", (target_id,))
-    rows = cursor.fetchall()
-    conn.close()
-
-    if not rows:
-        bot.send_message(chat_id, f"📄 **User `{target_id}` এর কোনো Hosted Bot নেই।**", parse_mode="Markdown")
-        return
-
-    msg = f"📜 **History — User `{target_id}` এর সব Hosted Bot:**\n━━━━━━━━━━━━━━━━━━━\n"
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for b in rows:
-        if b['deleted_by_user'] == 1:
-            icon = "🗑️ Deleted (saved)"
-        elif b['upload_status'] == 'pending':
-            icon = "⏳ Pending"
-        elif b['locked'] == 1:
-            icon = "🔒 Locked"
-        elif b['status'] == 'running' and b['pid'] and psutil.pid_exists(b['pid']):
-            icon = "🟢 Running"
-        else:
-            icon = "🔴 Stopped"
-        msg += f"• `{b['filename']}` — {icon}\n"
-        markup.add(
-            mk_btn(f"📄 {b['filename']}", callback_data=f"admin_botview_{b['id']}", style=PRIMARY),
-            mk_btn("🗑️ Delete", callback_data=f"admin_botdel_{b['id']}", style=DANGER)
-        )
-    bot.send_message(chat_id, msg[:4000], parse_mode="Markdown", reply_markup=markup)
-
-def send_user_zip_to_admin(chat_id, target_id):
-    zip_path = sync_user_zip(target_id)
-    if not zip_path or not os.path.exists(zip_path):
-        bot.send_message(chat_id, f"❌ **User `{target_id}` এর কোনো Hosted File নেই।**", parse_mode="Markdown")
-    else:
-        try:
-            with open(zip_path, 'rb') as f:
-                bot.send_document(chat_id, f, caption=f"📦 User `{target_id}` এর সব Hosted File (.zip)", parse_mode="Markdown")
-        except Exception as e:
-            bot.send_message(chat_id, f"❌ Error: `{str(e)}`")
-    # Below the zip: full history/list of this user's bots with individual download
-    render_user_bots_list(chat_id, target_id)
-
-def send_bot_file_to_admin(chat_id, bot_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    conn.close()
-    if not b or not os.path.exists(b['filepath']):
-        bot.send_message(chat_id, "❌ **File পাওয়া যায়নি।**")
-        return
-
-    # Detect zip-based bots: original filename ends with .zip
-    orig_name = b['original_filename'] or b['filename'] or ''
-    if orig_name.lower().endswith('.zip'):
-        # filepath points to entry .py inside the extracted folder —
-        # we need to zip the ENTIRE folder and send that.
-        bot_dir = os.path.dirname(b['filepath'])
-        user_dir = os.path.join(HOST_DIR, str(b['user_id']))
-        is_subfolder = (
-            os.path.isdir(bot_dir)
-            and os.path.abspath(bot_dir) != os.path.abspath(user_dir)
-        )
-        if is_subfolder:
-            tmp_zip = os.path.join(ARCHIVE_DIR, f"admin_dl_{bot_id}_{int(time.time())}.zip")
-            try:
-                with zipfile.ZipFile(tmp_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
-                    for root, _dirs, files in os.walk(bot_dir):
-                        for fname in files:
-                            fpath = os.path.join(root, fname)
-                            arcname = os.path.relpath(fpath, bot_dir)
-                            zf.write(fpath, arcname=arcname)
-                with open(tmp_zip, 'rb') as f:
-                    bot.send_document(
-                        chat_id, f,
-                        caption=f"📦 `{orig_name}` (Full Zip) — Owner `{b['user_id']}`",
-                        parse_mode="Markdown"
-                    )
-            except Exception as e:
-                bot.send_message(chat_id, f"❌ Zip Error: `{str(e)}`")
-            finally:
-                try:
-                    os.remove(tmp_zip)
-                except Exception:
-                    pass
-            return
-
-    # Plain .py file — send as-is
-    try:
-        with open(b['filepath'], 'rb') as f:
-            bot.send_document(chat_id, f, caption=f"📄 `{b['filename']}` — Owner `{b['user_id']}`", parse_mode="Markdown")
-    except Exception as e:
-        bot.send_message(chat_id, f"❌ Error: `{str(e)}`")
-
-# ==================== BOT CONTROL ACTIONS (USER) ====================
-def render_bot_control(chat_id, bot_id, msg_id=None):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    conn.close()
-
-    if not b:
-        bot.send_message(chat_id, "❌ Bot process not found.")
-        return
-
-    if b['deleted_by_user'] == 1:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 My Hosted Bots", callback_data="my_bots", style=PRIMARY))
-        send_or_edit(chat_id, "❌ **এই Bot টি Delete করা হয়েছে।**", markup, msg_id)
-        return
-
-    is_running = b['status'] == 'running' and b['pid'] and psutil.pid_exists(b['pid'])
-    if b['upload_status'] == 'pending':
-        status_icon = "⏳ Pending Admin Approval"
-    elif b['locked'] == 1:
-        status_icon = "🔒 Locked by Admin"
-    else:
-        status_icon = "🟢 Running" if is_running else "🔴 Stopped"
-
-    msg = (
-        f"🤖 **Bot Control Panel**\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"📄 **File:** `{b['filename']}`\n"
-        f"📊 **Status:** {status_icon}\n"
-        f"🆔 **PID:** `{b['pid'] if is_running else 'N/A'}`\n"
-        f"━━━━━━━━━━━━━━━━━━━"
-    )
-
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    if b['upload_status'] == 'pending':
-        msg += "\n\n⏳ **এই Bot টি এখনো Admin কর্তৃক Approve হয়নি। Approve না হওয়া পর্যন্ত Start করা যাবে না।**"
-    elif b['locked'] == 1:
-        msg += "\n\n⚠️ **এই Bot টি Admin কর্তৃক Lock করা হয়েছে। Admin Unlock না করা পর্যন্ত চালু করা যাবে না।**"
-    elif is_running:
-        markup.add(mk_btn("🛑 Stop Bot", callback_data=f"stopbot_{b['id']}", style=DANGER))
-    else:
-        markup.add(mk_btn("▶️ Start Bot", callback_data=f"startbot_{b['id']}", style=SUCCESS))
-
-    markup.add(
-        mk_btn("📜 Live Logs", callback_data=f"logbot_{b['id']}", style=PRIMARY),
-        mk_btn("🧹 Clear Logs", callback_data=f"clearlog_{b['id']}", style=PRIMARY)
-    )
-    markup.add(
-        mk_btn("📋 Pip Packages", callback_data=f"piplist_{b['id']}", style=PRIMARY),
-        mk_btn("🔄 Refresh Panel", callback_data=f"manage_{b['id']}", style=PRIMARY)
-    )
-    markup.add(mk_btn("💻 Send Command (Terminal)", callback_data=f"sendcmd_{b['id']}", style=PRIMARY))
-    markup.add(mk_btn("🗑️ Delete Bot", callback_data=f"delbot_{b['id']}", style=DANGER))
-    markup.add(mk_btn("🔙 My Hosted Bots", callback_data="my_bots", style=PRIMARY))
-
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def start_bot_action(chat_id, bot_id, msg_id, admin_view=False):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-
-    # Admin can force-start a bot regardless of pending/locked/deleted state
-    # ("agger moto sob korte parbe"); normal users still go through the
-    # usual approval/lock checks.
-    if not admin_view:
-        if b and b['deleted_by_user'] == 1:
-            conn.close()
-            markup = types.InlineKeyboardMarkup()
-            markup.add(mk_btn("🔙 My Hosted Bots", callback_data="my_bots", style=PRIMARY))
-            send_or_edit(chat_id, "❌ **এই Bot টি Delete করা হয়েছে।**", markup, msg_id)
-            return
-
-        if b and b['upload_status'] == 'pending':
-            conn.close()
-            bot.send_message(chat_id, "⏳ **এই Bot টি এখনো Admin কর্তৃক Approve হয়নি।**")
-            render_bot_control(chat_id, bot_id, msg_id)
-            return
-
-        if b and b['locked'] == 1:
-            conn.close()
-            bot.send_message(chat_id, "🔒 **এই Bot টি Admin কর্তৃক Lock করা হয়েছে। এখন Start করা যাবে না।**")
-            render_bot_control(chat_id, bot_id, msg_id)
-            return
-
-        if b and is_free_time_exhausted(b['user_id']):
-            conn.close()
-            bot.send_message(
-                chat_id,
-                "⏰ **আপনার Free Plan এর হোস্টিং সময় শেষ হয়ে গেছে।**\n💎 আবার হোস্ট করতে হলে একটি Plan কিনুন।"
-            )
-            render_bot_control(chat_id, bot_id, msg_id)
-            return
-
-    if b and (not b['pid'] or not psutil.pid_exists(b['pid'])):
-        try:
-            log_file = open(b['logpath'], 'a', encoding='utf-8')
-            process = subprocess.Popen(
-                [sys.executable, "-u", os.path.basename(b['filepath'])],
-                stdout=log_file,
-                stderr=log_file,
-                cwd=os.path.dirname(b['filepath'])
-            )
-            log_file.close()
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            cursor.execute("UPDATE hosted_bots SET status = 'running', pid = ?, started_at = ? WHERE id = ?", (process.pid, now_str, bot_id))
-            conn.commit()
-        except Exception as e:
-            print(f"⚠️ start_bot_action failed for bot {bot_id}: {e}")
-    conn.close()
-    if admin_view:
-        render_admin_bot_detail(chat_id, bot_id, msg_id)
-    else:
-        render_bot_control(chat_id, bot_id, msg_id)
-
-def stop_bot_action(chat_id, bot_id, msg_id, admin_view=False):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-
-    if b and b['pid']:
-        try:
-            if psutil.pid_exists(b['pid']):
-                p = psutil.Process(b['pid'])
-                p.kill()
-        except Exception:
-            pass
-
-    cursor.execute("UPDATE hosted_bots SET status = 'stopped', pid = NULL WHERE id = ?", (bot_id,))
-    conn.commit()
-    conn.close()
-    if admin_view:
-        render_admin_bot_detail(chat_id, bot_id, msg_id)
-    else:
-        render_bot_control(chat_id, bot_id, msg_id)
-
-def show_logs_action(chat_id, bot_id, msg_id, admin_view=False):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    conn.close()
-
-    if not b or not os.path.exists(b['logpath']):
-        bot.send_message(chat_id, "❌ Log file missing.")
-        return
-
-    try:
-        with open(b['logpath'], 'r', encoding='utf-8', errors='ignore') as f:
-            lines = f.readlines()
-            last_lines = "".join(lines[-35:])
-
-        if not last_lines.strip():
-            last_lines = "No logs recorded yet."
-
-        msg = f"📜 **Live Logs for `{b['filename']}`:**\n```\n{last_lines[:3500]}\n```"
-        markup = types.InlineKeyboardMarkup()
-        if admin_view:
-            markup.add(mk_btn("🔄 Refresh Logs", callback_data=f"admin_botlogs_{bot_id}", style=PRIMARY))
-            markup.add(mk_btn("🔙 Back to Bot", callback_data=f"admin_botview_{bot_id}", style=PRIMARY))
-        else:
-            markup.add(
-                mk_btn("🔄 Refresh Logs", callback_data=f"logbot_{bot_id}", style=PRIMARY),
-                mk_btn("🧹 Clear Logs", callback_data=f"clearlog_{bot_id}", style=PRIMARY)
-            )
-            markup.add(mk_btn("🔙 Back to Management", callback_data=f"manage_{bot_id}", style=PRIMARY))
-        send_or_edit(chat_id, msg, markup, msg_id)
-    except Exception as e:
-        bot.send_message(chat_id, f"❌ Error: `{str(e)}`")
-
-def clear_logs_action(chat_id, bot_id, msg_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT logpath FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    conn.close()
-
-    if b and os.path.exists(b['logpath']):
-        open(b['logpath'], 'w').close()
-    show_logs_action(chat_id, bot_id, msg_id)
-
-def show_pip_action(chat_id, bot_id, msg_id):
-    try:
-        res = subprocess.run([sys.executable, "-m", "pip", "list"], capture_output=True, text=True)
-        packages = res.stdout[:3000]
-        msg = f"📋 **Installed Python Packages:**\n```\n{packages}\n```"
-        markup = types.InlineKeyboardMarkup()
-        markup.add(mk_btn("🔙 Back to Management", callback_data=f"manage_{bot_id}", style=PRIMARY))
-        send_or_edit(chat_id, msg, markup, msg_id)
-    except Exception as e:
-        bot.send_message(chat_id, f"❌ Error: `{str(e)}`")
-
-def process_send_command(message, bot_id):
-    """Lets a user run ANY shell command for their own bot's environment.
-    The command is executed in the bot's working directory (cwd)."""
-    chat_id = message.chat.id
-    user_id = message.from_user.id
-    cmd_text = (message.text or "").strip()
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-    conn.close()
-    if not b or (b['user_id'] != user_id and user_id != ADMIN_ID):
-        bot.reply_to(message, "❌ **Bot পাওয়া যায়নি।**")
-        return
-
-    if not cmd_text:
-        bot.reply_to(message, "❌ **কোনো command লেখেননি। আবার চেষ্টা করুন।**")
-        return
-
-    wait_msg = bot.reply_to(message, f"⏳ **Running:** `{cmd_text[:100]}`\nএকটু অপেক্ষা করুন...")
-    try:
-        res = subprocess.run(
-            cmd_text,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            cwd=os.path.dirname(b['filepath'])
-        )
-        output = (res.stdout + "\n" + res.stderr).strip()
-        output = output[-3000:] if output else "(no output)"
-        exit_icon = "✅" if res.returncode == 0 else "⚠️"
-        result_msg = f"{exit_icon} **Exit Code:** `{res.returncode}`\n📋 **Output:**\n```\n{output}\n```"
-    except subprocess.TimeoutExpired:
-        result_msg = "❌ **Command timed out (180s)।**"
-    except Exception as e:
-        result_msg = f"❌ **Error:** `{str(e)}`"
-
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🔙 Back to Management", callback_data=f"manage_{bot_id}", style=PRIMARY))
-    try:
-        bot.edit_message_text(result_msg[:4000], chat_id=chat_id, message_id=wait_msg.message_id,
-                               parse_mode="Markdown", reply_markup=markup)
-    except Exception:
-        bot.send_message(chat_id, result_msg[:4000], parse_mode="Markdown", reply_markup=markup)
-
-def delete_bot_action(chat_id, bot_id, msg_id, admin_view=False):
-    """PERMANENT delete — actually removes the file, log, and DB row.
-    Only reachable from the Admin Panel ('🗑️ Permanently Delete'). A
-    user's own delete never calls this anymore — see soft_delete_bot_action."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-
-    if b:
-        if b['pid'] and psutil.pid_exists(b['pid']):
-            try:
-                psutil.Process(b['pid']).kill()
-            except Exception:
-                pass
-        if os.path.exists(b['filepath']):
-            try: os.remove(b['filepath'])
-            except Exception: pass
-        if os.path.exists(b['logpath']):
-            try: os.remove(b['logpath'])
-            except Exception: pass
-
-    cursor.execute("DELETE FROM hosted_bots WHERE id = ?", (bot_id,))
-    conn.commit()
-    conn.close()
-
-    if b:
-        sync_user_zip(b['user_id'])
-
-    markup = types.InlineKeyboardMarkup()
-    if admin_view:
-        markup.add(mk_btn("🔙 All Bots", callback_data="admin_bots_menu", style=PRIMARY))
-    else:
-        markup.add(mk_btn("🔙 My Hosted Bots", callback_data="my_bots", style=PRIMARY))
-    send_or_edit(chat_id, "🗑️ **Bot script and logs permanently deleted.**", markup, msg_id)
-
-def soft_delete_bot_action(chat_id, bot_id, msg_id):
-    """USER delete: only removes the bot from the user's own list. The
-    process is stopped, but the file + log are NEVER removed from disk —
-    they stay saved and remain visible, downloadable (single or zipped),
-    restorable, and fully controllable (start/stop/permanent-delete) from
-    the Admin Panel's 'All Hosted Bots' → Deleted category."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hosted_bots WHERE id = ?", (bot_id,))
-    b = cursor.fetchone()
-
-    if b and b['pid'] and psutil.pid_exists(b['pid']):
-        try:
-            psutil.Process(b['pid']).kill()
-        except Exception:
-            pass
-
-    cursor.execute(
-        "UPDATE hosted_bots SET status = 'stopped', pid = NULL, deleted_by_user = 1 WHERE id = ?",
-        (bot_id,)
-    )
-    conn.commit()
-    conn.close()
-
-    markup = types.InlineKeyboardMarkup()
-    markup.add(mk_btn("🔙 My Hosted Bots", callback_data="my_bots", style=PRIMARY))
-    send_or_edit(chat_id, "🗑️ **Bot আপনার লিস্ট থেকে সরানো হয়েছে।**", markup, msg_id)
-
-# ==================== STEP PROCESSORS ====================
-def process_claim_code(message):
-    if not message.text:
-        bot.reply_to(message, "❌ **Invalid input!** Please send text coupon code.")
-        return
-    code_input = message.text.strip()
-    user_id = message.from_user.id
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM prime_codes WHERE code = ?", (code_input,))
-    row = cursor.fetchone()
-
-    if not row:
-        conn.close()
-        bot.reply_to(message, "❌ **Invalid code!**")
-        return
-
-    # A single user can redeem a given code only ONCE, even if that code
-    # still has uses left for other users (max_uses > 1).
-    cursor.execute(
-        "SELECT 1 FROM prime_code_redemptions WHERE code = ? AND user_id = ?",
-        (code_input, user_id)
-    )
-    if cursor.fetchone():
-        conn.close()
-        bot.reply_to(message, "❌ **আপনি ইতিমধ্যে এই Code টি একবার Redeem করেছেন। একটি Code একজন User শুধু একবারই ব্যবহার করতে পারবেন।**")
-        return
-
-    if row['used_count'] >= row['max_uses']:
-        conn.close()
-        bot.reply_to(message, "❌ **এই Code এর ব্যবহারের সীমা শেষ হয়ে গেছে।**")
-        return
-
-    new_used = row['used_count'] + 1
-    cursor.execute(
-        "INSERT INTO prime_code_redemptions (code, user_id, redeemed_at) VALUES (?, ?, ?)",
-        (code_input, user_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    )
-    if new_used >= row['max_uses']:
-        cursor.execute("DELETE FROM prime_codes WHERE code = ?", (code_input,))
-        # Also clean up the per-user redemption log for this now-exhausted
-        # code, since the code row itself no longer exists.
-        cursor.execute("DELETE FROM prime_code_redemptions WHERE code = ?", (code_input,))
-    else:
-        cursor.execute("UPDATE prime_codes SET used_count = ? WHERE code = ?", (new_used, code_input))
-    conn.commit()
-    conn.close()
-
-    tk = row['tk'] or 0
-    if tk > 0:
-        new_bal = adjust_balance(user_id, tk)
-        bot.reply_to(
-            message,
-            f"🎉 **Code Redeem সফল হয়েছে!**\n👛 `{tk}` TK আপনার Wallet-এ যোগ হয়েছে। নতুন Balance: `{new_bal}` TK\n\n"
-            f"💎 Plan কিনতে PRIME VIP ZONE-এ যান।",
-            parse_mode="Markdown"
-        )
-    else:
-        bot.reply_to(message, "❌ **এই Code তে কোনো Reward নেই।**")
-
-def process_trx_id(message, req_type, ref_id, method_id):
-    user_id = message.from_user.id
-    if not message.text or not message.text.strip():
-        bot.reply_to(message, "❌ **Invalid TrxID!** আবার চেষ্টা করুন।")
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM payment_methods WHERE id = ?", (method_id,))
-    m = cursor.fetchone()
-
-    if not m:
-        conn.close()
-        bot.reply_to(message, "❌ **Payment Method পাওয়া যায়নি। আবার চেষ্টা করুন।**")
-        return
-
-    plan_id = None
-    amount = 0
-    plan_summary = ""
-
-    if req_type in ('plan', 'plan_gap'):
-        cursor.execute("SELECT * FROM plans WHERE id = ?", (ref_id,))
-        p = cursor.fetchone()
-        if not p:
-            conn.close()
-            bot.reply_to(message, "❌ **Plan পাওয়া যায়নি। আবার চেষ্টা করুন।**")
-            return
-        plan_id = p['id']
-        plan_summary = f"🗂️ Plan: {p['bots']} Bots / {p['days']} Days\n"
-        if req_type == 'plan':
-            amount = p['price']
-        else:
-            row = get_user_row(user_id)
-            balance = row['balance'] if row else 0
-            amount = max(0, p['price'] - balance)
-    else:
-        amount = ref_id
-
-    trx_id = message.text.strip()
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    cursor.execute(
-        "INSERT INTO payment_requests (user_id, req_type, plan_id, method, amount, trx_id, status, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
-        (user_id, req_type, plan_id, m['name'], amount, trx_id, now_str)
-    )
-    req_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-
-    bot.reply_to(
-        message,
-        f"✅ **আপনার Payment Request জমা হয়েছে!**\n"
-        f"🆔 Request ID: `{req_id}`\n"
-        f"{plan_summary}"
-        f"💳 Method: {m['name']}\n"
-        f"💰 Amount: {amount} TK\n"
-        f"🧾 TrxID: `{trx_id}`\n\n"
-        f"⏳ Admin রিভিউ করার পর অটো চালু হয়ে যাবে।",
-        parse_mode="Markdown"
-    )
-
-    admin_msg = (
-        f"🔔 **নতুন Payment Request!**\n"
-        f"🆔 Req ID: `{req_id}`\n"
-        f"👤 User ID: `{user_id}`\n"
-        f"{plan_summary}"
-        f"💳 Method: {m['name']}\n"
-        f"💰 Amount: {amount} TK\n"
-        f"🧾 TrxID: `{trx_id}`\n"
-        f"🕒 {now_str}"
-    )
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        mk_btn("✅ Accept", callback_data=f"trxaccept_{req_id}", style=SUCCESS),
-        mk_btn("❌ Reject", callback_data=f"trxreject_{req_id}", style=DANGER)
-    )
-    try:
-        bot.send_message(ADMIN_ID, admin_msg, parse_mode="Markdown", reply_markup=markup)
-    except Exception:
-        pass
-
-# ==================== RICH BROADCAST WIZARD ====================
-def start_broadcast_wizard(chat_id):
-    BROADCAST_STATE[ADMIN_ID] = {}
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        mk_btn("↪️ Forward একটি Message", callback_data="bcast_mode_forward", style=PRIMARY),
-        mk_btn("✏️ নতুন Message লিখবো", callback_data="bcast_mode_compose", style=SUCCESS)
-    )
-    bot.send_message(chat_id, "📢 **Broadcast করার জন্য একটি মেথড বেছে নিন:**", parse_mode="Markdown", reply_markup=markup)
-
-def process_broadcast_forward_capture(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    st = BROADCAST_STATE.get(ADMIN_ID, {"mode": "forward"})
-    st["forward_from_chat_id"] = message.chat.id
-    st["forward_message_id"] = message.message_id
-    BROADCAST_STATE[ADMIN_ID] = st
-    ask_broadcast_buttons(message.chat.id)
-
-def process_broadcast_media_capture(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    st = BROADCAST_STATE.get(ADMIN_ID, {"mode": "compose"})
-    file_id, media_type = None, None
-    if message.photo:
-        file_id, media_type = message.photo[-1].file_id, "photo"
-    elif message.video:
-        file_id, media_type = message.video.file_id, "video"
-    elif message.document:
-        file_id, media_type = message.document.file_id, "document"
-    if not file_id:
-        m = bot.reply_to(message, "❌ **Photo/Video/Document পাঠান।** আবার চেষ্টা করুন:")
-        bot.register_next_step_handler(m, process_broadcast_media_capture)
-        return
-    st["media_file_id"] = file_id
-    st["media_type"] = media_type
-    st["caption"] = message.caption or ""
-    BROADCAST_STATE[ADMIN_ID] = st
-    ask_broadcast_buttons(message.chat.id)
-
-def process_broadcast_text_capture(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    if not message.text:
-        m = bot.reply_to(message, "❌ **Text পাঠান।** আবার চেষ্টা করুন:")
-        bot.register_next_step_handler(m, process_broadcast_text_capture)
-        return
-    st = BROADCAST_STATE.get(ADMIN_ID, {"mode": "compose"})
-    st["text"] = message.text
-    BROADCAST_STATE[ADMIN_ID] = st
-    ask_broadcast_buttons(message.chat.id)
-
-def ask_broadcast_buttons(chat_id):
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        mk_btn("✅ Yes, Button যোগ করবো", callback_data="bcast_btn_yes", style=SUCCESS),
-        mk_btn("❌ No Button", callback_data="bcast_btn_no", style=DANGER)
-    )
-    bot.send_message(chat_id, "🔘 **এই Broadcast এ Button যোগ করবেন?**", parse_mode="Markdown", reply_markup=markup)
-
-def process_broadcast_buttons_capture(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    if not message.text:
-        m = bot.reply_to(message, "❌ **সঠিক ফরম্যাটে বাটন লিখুন।** আবার চেষ্টা করুন:")
-        bot.register_next_step_handler(m, process_broadcast_buttons_capture)
-        return
-    buttons = []
-    for line in message.text.strip().splitlines():
-        if "-" not in line:
-            continue
-        name, link = line.split("-", 1)
-        name, link = name.strip(), link.strip()
-        if not link.startswith("http"):
-            link = "https://" + link
-        if name and link:
-            buttons.append({"name": name, "link": link, "style": PRIMARY})
-    if not buttons:
-        m = bot.reply_to(message, "❌ **কোনো সঠিক বাটন পাওয়া যায়নি। ফরম্যাট:** `Name - https://link.com`\nআবার চেষ্টা করুন:")
-        bot.register_next_step_handler(m, process_broadcast_buttons_capture)
-        return
-    st = BROADCAST_STATE.get(ADMIN_ID, {})
-    st["buttons"] = buttons
-    BROADCAST_STATE[ADMIN_ID] = st
-    render_broadcast_preview(message.chat.id, ADMIN_ID)
-
-def render_broadcast_preview(chat_id, user_id, msg_id=None):
-    st = BROADCAST_STATE.get(user_id, {})
-    if not st:
-        send_or_edit(chat_id, "❌ **কোনো Broadcast তৈরি হচ্ছে না। আবার শুরু করুন।**", admin_panel_keyboard(), msg_id)
-        return
-
-    lines = ["👁️ **Broadcast Preview**", "━━━━━━━━━━━━━━━━━━━"]
-    if st.get("forward_message_id"):
-        lines.append("↪️ একটি Forwarded Message পাঠানো হবে।")
-    elif st.get("media_file_id"):
-        lines.append(f"🖼️ Media ({st.get('media_type')}) + Caption পাঠানো হবে।")
-    elif st.get("text"):
-        preview_text = st["text"][:200]
-        lines.append(f"✏️ Text:\n{preview_text}")
-    lines.append("\nবাটন Color পরিবর্তন করতে বাটনে ক্লিক করুন, তারপর Send করুন।")
-    msg = "\n".join(lines)
-
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for i, b in enumerate(st.get("buttons", [])):
-        markup.add(mk_btn(f"{b['name']} ({b['style']})", callback_data=f"bcastcolor_{i}", style=b['style']))
-    markup.add(
-        mk_btn("🚀 Send Broadcast", callback_data="bcast_send", style=SUCCESS),
-        mk_btn("❌ Cancel", callback_data="bcast_cancel", style=DANGER)
-    )
-    send_or_edit(chat_id, msg, markup, msg_id)
-
-def _build_broadcast_markup(st):
-    buttons = st.get("buttons") or []
-    if not buttons:
-        return None
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for b in buttons:
-        markup.add(mk_btn(b['name'], url=b['link'], style=b['style']))
-    return markup
-
-def execute_broadcast(chat_id, user_id):
-    st = BROADCAST_STATE.get(user_id)
-    if not st:
-        bot.send_message(chat_id, "❌ **কোনো Broadcast তৈরি হয়নি।**")
-        return
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_id FROM users")
-    all_users = [r['user_id'] for r in cursor.fetchall()]
-    conn.close()
-
-    markup = _build_broadcast_markup(st)
-    sent, failed = 0, 0
-    status_msg = bot.send_message(chat_id, f"📢 Broadcasting to {len(all_users)} users...")
-
-    for uid in all_users:
-        try:
-            if st.get("forward_message_id"):
-                if markup:
-                    bot.copy_message(uid, st["forward_from_chat_id"], st["forward_message_id"], reply_markup=markup)
-                else:
-                    bot.forward_message(uid, st["forward_from_chat_id"], st["forward_message_id"])
-            elif st.get("media_file_id"):
-                mtype = st.get("media_type")
-                caption = st.get("caption") or ""
-                if mtype == "photo":
-                    bot.send_photo(uid, st["media_file_id"], caption=caption, reply_markup=markup)
-                elif mtype == "video":
-                    bot.send_video(uid, st["media_file_id"], caption=caption, reply_markup=markup)
-                else:
-                    bot.send_document(uid, st["media_file_id"], caption=caption, reply_markup=markup)
-            else:
-                bot.send_message(uid, st.get("text", ""), reply_markup=markup)
-            sent += 1
-        except Exception:
-            failed += 1
-        time.sleep(0.05)
-
-    BROADCAST_STATE.pop(user_id, None)
-    try:
-        bot.edit_message_text(f"✅ **Broadcast complete!**\nSent: `{sent}` | Failed: `{failed}`", chat_id, status_msg.message_id, parse_mode="Markdown")
-    except Exception:
-        pass
-
-def process_admin_genkey(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    try:
-        tk_s, uses_s = message.text.strip().split("-")
-        tk, uses = int(tk_s), int(uses_s)
-        if uses <= 0:
-            raise ValueError
-    except Exception:
-        bot.reply_to(message, "❌ **ভুল ফরম্যাট!** সঠিক ফরম্যাট: `tk-uses` যেমন `50-5`")
-        return
-
-    code = "PRIME-" + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO prime_codes (code, tk, days, max_uses, used_count) VALUES (?, ?, 0, ?, 0)",
-        (code, tk, uses)
-    )
-    conn.commit()
-    conn.close()
-    bot.reply_to(
-        message,
-        f"🎟️ **Redeem Code Generated:**\n`{code}`\n👛 {tk} TK | 👥 {uses} Uses",
-        parse_mode="Markdown"
-    )
-
-@bot.message_handler(commands=['genkey'])
-def gen_key_cmd(message):
-    if message.from_user.id != ADMIN_ID: return
-    try:
-        args = message.text.split()[1:]
-        tk = int(args[0]) if len(args) > 0 else 0
-        uses = int(args[1]) if len(args) > 1 else 1
-    except Exception:
-        tk, uses = 0, 1
-    code = "PRIME-" + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO prime_codes (code, tk, days, max_uses, used_count) VALUES (?, ?, 0, ?, 0)",
-        (code, tk, uses)
-    )
-    conn.commit()
-    conn.close()
-    bot.reply_to(
-        message,
-        f"🎟️ **Redeem Code Generated:**\n`{code}`\n👛 {tk} TK | 👥 {uses} Uses",
-        parse_mode="Markdown"
-    )
-
-# ==================== HIGH PERFORMANCE POLLING ====================
-if __name__ == '__main__':
-    print("🎬 Made by Sohan YT")
-    print("⚡ Ultra-Fast Prime Hosting Server v3.4 Running...")
-    while True:
-        try:
-            bot.infinity_polling(
-                skip_pending=True,
-                timeout=10,
-                long_polling_timeout=5
-            )
-        except Exception as e:
-            print(f"⚠️ Polling crashed, restarting in 5s: {e}")
-            time.sleep(5)
+)
